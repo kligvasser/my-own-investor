@@ -100,6 +100,33 @@ def test_match_upgrades_suggestion_and_scorecard_sees_it(db) -> None:
     assert outcome.verdict == "good"  # +25% vs SPY +1%
 
 
+def test_match_accepts_approval_shortly_after_fill(db) -> None:
+    """Trade in the IB portal first, click approve minutes later — same decision."""
+    db.execute(
+        """INSERT INTO suggestions (id, created_at, week_end, ticker, action, status, decided_at)
+           VALUES ('s1', ?, ?, 'VRT', 'BUY', 'APPROVED', ?)""",
+        [T0, T0.date(), T1 + timedelta(minutes=5)],
+    )
+    _snap(db, T0, "VRT", 0.0, 0.0)
+    _snap(db, T1, "VRT", 50, 120.0)
+    detect_external_moves(db)
+    assert match_moves_to_suggestions(db) == 1
+    (status,) = db.execute("SELECT status FROM suggestions WHERE id = 's1'").fetchone()
+    assert status == "EXECUTED"
+
+
+def test_match_rejects_approval_beyond_grace(db) -> None:
+    db.execute(
+        """INSERT INTO suggestions (id, created_at, week_end, ticker, action, status, decided_at)
+           VALUES ('s1', ?, ?, 'VRT', 'BUY', 'APPROVED', ?)""",
+        [T0, T0.date(), T1 + timedelta(days=3)],
+    )
+    _snap(db, T0, "VRT", 0.0, 0.0)
+    _snap(db, T1, "VRT", 50, 120.0)
+    detect_external_moves(db)
+    assert match_moves_to_suggestions(db) == 0  # 3 days later is a new decision
+
+
 def test_unmatched_move_is_judged_unadvised(db) -> None:
     _snap(db, T0, "SMCI", 0.0, 0.0)
     _snap(db, T1, "SMCI", 100, 50.0)

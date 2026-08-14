@@ -26,7 +26,8 @@ log = get_logger(__name__)
 
 QTY_EPS = 1e-6
 MIN_VALUE_USD = 200.0  # ignore dust (DRIP fractions, rounding) — not decisions
-MATCH_WINDOW_DAYS = 7  # a suggestion approved within this window can claim a move
+MATCH_WINDOW_DAYS = 7  # a suggestion approved this long before the fill can claim it
+MATCH_GRACE_DAYS = 2  # ...or this soon after — approving right after trading is normal
 
 
 def snapshot_account(con: duckdb.DuckDBPyConnection) -> bool:
@@ -140,13 +141,19 @@ def detect_external_moves(
 
 
 def match_moves_to_suggestions(
-    con: duckdb.DuckDBPyConnection, *, window_days: int = MATCH_WINDOW_DAYS
+    con: duckdb.DuckDBPyConnection,
+    *,
+    window_days: int = MATCH_WINDOW_DAYS,
+    grace_days: int = MATCH_GRACE_DAYS,
 ) -> int:
-    """Claim external moves for APPROVED suggestions decided shortly before them.
+    """Claim external moves for APPROVED suggestions decided around the same time.
 
     A match upgrades the suggestion to EXECUTED and writes a synthetic filled order
     at the estimated price, so the decision scorecard judges it from what the trade
-    actually (approximately) cost. Direction must agree; the newest suggestion wins.
+    actually (approximately) cost. Direction must agree. The decision may come
+    shortly *after* the fill (trade in the IB portal, then click approve) — the
+    trade and the card describe the same point in time either way; the suggestion
+    closest in time to the fill wins.
     """
     moves = con.execute(
         "SELECT id, detected_at, ticker, delta_qty, est_price FROM external_moves "
@@ -160,10 +167,16 @@ def match_moves_to_suggestions(
             SELECT id FROM suggestions
             WHERE ticker = ? AND status = 'APPROVED'
               AND action IN ({", ".join("?" for _ in actions)})
-              AND decided_at <= ? AND decided_at > ?
-            ORDER BY decided_at DESC LIMIT 1
+              AND decided_at > ? AND decided_at <= ?
+            ORDER BY abs(epoch(decided_at) - epoch(?::TIMESTAMP)) LIMIT 1
             """,
-            [ticker, *actions, detected_at, detected_at - timedelta(days=window_days)],
+            [
+                ticker,
+                *actions,
+                detected_at - timedelta(days=window_days),
+                detected_at + timedelta(days=grace_days),
+                detected_at,
+            ],
         ).fetchone()
         if not row:
             continue
