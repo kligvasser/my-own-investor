@@ -65,6 +65,41 @@ next phase starts.
 >   self-contained `reports/YYYY-Wnn.html` (responsive, dark-mode aware, no
 >   external assets); the dashboard offers Markdown and HTML downloads and renders
 >   legacy reports on the fly. New dep: `markdown`. Tests 105 → 112.
+>
+> **Post-plan additions (2026-08-14) — community sentiment + decision scorecard:**
+> - **Community-sentiment collector** (`src/moi/ingest/social.py`, migration 009):
+>   shells out to a pinned checkout of the last30days engine
+>   (`~/.moi/last30days-skill`, v3.19.0; keyless Reddit/HN/StockTwits/GitHub) per
+>   ticker — holdings + top-scored candidates, per-ticker cadence window so
+>   nightly runs stay cheap. The versioned agent-JSON export lands in
+>   `social_signals` + `social_runs`; per-source outcomes are stored so digests
+>   report a failed source as a coverage gap, never as "no discussion". The same
+>   checkout is symlinked to `~/.claude/skills/last30days` for interactive use.
+> - **On-topic gate** (`digests.social_digest`): the engine's relevance score is
+>   unreliable at small-cap scale, so digest items must name the company in the
+>   title (uppercase-ticker word, $cashtag, distinctive name token, or leading
+>   name phrase) — kills keyword-collision junk (FORM/LITE/ONTO are English words).
+> - **Decision scorecard** (`src/moi/report/decisions.py`): every approved/rejected
+>   suggestion marked to market vs SPY from its decision date (fill price when an
+>   order filled, else next close). Approvals are judged by the alpha they earned,
+>   rejections by the alpha they dodged; verdicts good/bad/wash/too-early/no-data.
+>   Digest joins the signal bundle (agents see how past calls resolved) and the
+>   report gains "Community pulse" + "Decision review" sections; the dashboard
+>   Journal page now leads with hit-rate tiles, a marked-to-market decisions
+>   table, and a per-decision alpha chart.
+> - **External-move tracking** (`src/moi/ingest/moves.py`, migration 010): trades
+>   made directly in the IB portal are followed silently — the nightly job
+>   snapshots the account, diffs consecutive snapshots per account, subtracts what
+>   moi's own filled orders explain, and records the rest (`moi collect broker` on
+>   demand). Moves matching a recent APPROVED suggestion upgrade it to EXECUTED
+>   with a synthetic filled order at the estimated price (avg-cost algebra for
+>   buys, latest close for sells); unmatched moves are judged as UNADVISED
+>   decisions in the same scorecard (`decision_alpha` sign-normalization: up =
+>   good call for any action/status combination). `moi watch` gains a one-time
+>   `external_move` alert. First live run retroactively detected 3 real portal
+>   trades (MCD/SBUX/MAGS sells). Social sweep selection draws from the *built*
+>   (sector-capped) target portfolio, not raw top-N scores, so cap-promoted names
+>   are covered too. Tests 112 → 130.
 
 **Working conventions (all phases):**
 - Environment: conda via [`environment.yaml`](../environment.yaml); package installed

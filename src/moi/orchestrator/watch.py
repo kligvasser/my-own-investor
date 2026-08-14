@@ -24,7 +24,7 @@ RESEND_AFTER = timedelta(days=3)  # cool-down before an identical alert repeats
 @dataclass(frozen=True)
 class Alert:
     kind: str  # big_move | whale_filing | data_quality | stuck_order | stale_approval
-    #           | market_rotation
+    #           | market_rotation | external_move
     message: str
     key: str = ""  # dedup key within kind (defaults to the message)
 
@@ -177,6 +177,36 @@ def _fresh(con: duckdb.DuckDBPyConnection, alerts: list[Alert]) -> list[Alert]:
     return out
 
 
+def external_move_alerts(con: duckdb.DuckDBPyConnection, days: int = 3) -> list[Alert]:
+    """Recently detected position changes that no approved suggestion explains.
+
+    Confirmation, not accusation: the owner made these moves in the IB portal —
+    one alert acknowledges the system saw them and is now scoring them.
+    """
+    rows = con.execute(
+        """
+        SELECT id, ticker, delta_qty, est_value, detected_at
+        FROM external_moves
+        WHERE suggestion_id IS NULL AND detected_at >= current_date - ? * INTERVAL 1 DAY
+        ORDER BY detected_at
+        """,
+        [days],
+    ).fetchall()
+    out = []
+    for move_id, ticker, delta, value, detected in rows:
+        side = "BUY" if delta > 0 else "SELL"
+        size = f" (~${value:,.0f})" if value else ""
+        out.append(
+            Alert(
+                "external_move",
+                f"Unadvised move detected: {side} {abs(delta):g} {ticker}{size} "
+                f"on {detected:%Y-%m-%d} — tracked in the decision journal",
+                key=move_id,
+            )
+        )
+    return out
+
+
 def run_watch(con: duckdb.DuckDBPyConnection) -> list[Alert]:
     """Evaluate all triggers; notify anything that fired and isn't a recent repeat."""
     alerts = _fresh(
@@ -185,7 +215,8 @@ def run_watch(con: duckdb.DuckDBPyConnection) -> list[Alert]:
         + whale_filing_alerts(con)
         + data_quality_alerts(con)
         + execution_alerts(con)
-        + market_rotation_alerts(con),
+        + market_rotation_alerts(con)
+        + external_move_alerts(con),
     )
     if alerts:
         from moi.report.notify import send

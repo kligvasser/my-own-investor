@@ -20,14 +20,19 @@ collectors   ──►   features ──► composite score ──► portfolio 
 prices, 13F,       (point-in-time, leakage-tested)  (regime-    review thesis,
 insiders,                                            scaled,    bear case &
 Polymarket,        full signal bundle ──► agents:    sector     risk grade,
-news, FRED         theses, bear cases, risk vet,     caps)      approve/reject
-                   holdings exit review, PM summary             → moi execute
+news, FRED,        theses, bear cases, risk vet,     caps)      approve/reject
+social, broker     holdings exit review, PM summary             → moi execute
+snapshots                                                         (or IB portal —
+                   decision review: every past call             detected & scored
+                   marked to market vs SPY                        automatically)
 ```
 
 - **Data** — daily prices (yfinance/IBKR), whale 13F holdings with quarter-over-quarter
   diffs and insider Form 4s (SEC EDGAR), congressional trades (optional, Quiver/Unusual
-  Whales), Polymarket event probabilities, RSS news, FRED macro. All idempotent upserts
-  into a single DuckDB file.
+  Whales), Polymarket event probabilities, RSS news, FRED macro, and community sentiment
+  (Reddit/HN/StockTwits/GitHub via a pinned [last30days](https://github.com/mvanhorn/last30days-skill)
+  engine — per-source outcomes stored so a failed source is never mistaken for silence).
+  All idempotent upserts into a single DuckDB file.
 - **Signal** — a zero-parameter cross-sectional rank composite (52-week-high proximity,
   26/52-week momentum, small-size tilt). Out-of-sample rank-IC ≈ 0.06 (t ≈ 3.8) under
   purged walk-forward evaluation; a LightGBM challenger is evaluated alongside and gets
@@ -45,9 +50,17 @@ news, FRED         theses, bear cases, risk vet,     caps)      approve/reject
   every rail below on each order.
 - **Accountability** — the dashboard tracks the real account: per-holding P&L and
   trailing returns (1W–1Y) vs SPY, plus a journal of every suggestion, decision, and
-  order ever made. The weekly report ships as markdown **and** a self-contained,
-  phone-friendly HTML file (dark-mode aware, no external assets) — downloadable from
-  the dashboard or straight out of `reports/`.
+  order ever made. Every approve/reject is then **marked to market**: the Journal's
+  decision scorecard tracks each decision's forward alpha vs SPY (approvals judged by
+  the alpha they earned, rejections by the alpha they dodged), and the weekly report
+  replays the running score to the agents so past mistakes inform new judgments.
+  Trades made **directly in the IB portal** are followed silently too — nightly
+  account snapshots are diffed, changes moi's own orders don't explain are matched to
+  a recent approved suggestion (upgrading it to EXECUTED) or tracked as UNADVISED
+  moves, and both are scored identically. The
+  weekly report ships as markdown **and** a self-contained, phone-friendly HTML file
+  (dark-mode aware, no external assets) — downloadable from the dashboard or straight
+  out of `reports/`.
 - **Operations** — a Mission Control page shows every connection (broker, EDGAR, FRED,
   agents, scheduler) green/red, a data-freshness board, and one-click buttons that run
   the pipeline as background jobs with a live log.
@@ -94,8 +107,10 @@ Full setup (IBKR gateway, API keys, nightly/weekly scheduling): **[docs/SETUP.md
 |---|---|
 | `moi run` | **The one-shot:** collect all data → report + suggestions → urgent triggers |
 | `moi collect all` | Refresh every data source (nightly job) |
+| `moi collect social [TICKERS]` | Community sentiment sweep (last30days engine; holdings + target names) |
+| `moi collect broker` | Snapshot the IBKR account; detect & score trades made outside moi |
 | `moi weekly [--collect]` | Report pipeline only (what `moi run` wraps) |
-| `moi dashboard` | Streamlit UI — Mission control (status, one-click pipeline), report, approval queue, holdings, research |
+| `moi dashboard` | Streamlit UI — Mission control (status, one-click pipeline), report, approval queue, holdings, decision scorecard, research |
 | `moi ml scores` / `moi ml train` | Latest ranking / composite-vs-challenger evaluation |
 | `moi backtest run` | Walk-forward backtest vs baselines (gated) |
 | `moi approve/reject <id>` | Decide a suggestion (also available in the UI) |

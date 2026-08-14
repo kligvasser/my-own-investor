@@ -11,3 +11,16 @@ ibkr:
   port: 7497        # TWS paper. IB Gateway paper = 4002. Live = 7496 / 4001.
   client_id: 17
   readonly: true    # Phase 0: connection is read-only; no orders possible.
+
+# Community-sentiment collector (`moi collect social`) — shells out to a pinned
+# checkout of the last30days research engine (Reddit/HN/StockTwits/GitHub, keyless).
+# Install: git clone --branch v3.19.0 --depth 1 \
+#            https://github.com/mvanhorn/last30days-skill ~/.moi/last30days-skill
+social:
+  enabled: true
+  # engine_dir: /Users/you/.moi/last30days-skill   # default: ~/.moi/last30days-skill
+  top_n: 12           # match the portfolio top_n so every target name has coverage
+  max_tickers: 18     # hard cap per collect run (each ticker takes minutes)
+  cadence_days: 6     # skip tickers refreshed within this window
+  per_ticker_timeout: 420
+  # sources: "reddit,hackernews,stocktwits"        # optional restriction; empty = all

@@ -31,6 +31,39 @@ Machine-specific non-secret overrides go in `config/settings.local.yaml`
 (see `config/settings.example.yaml`). Precedence: env vars > `.env` >
 `settings.local.yaml` > `settings.yaml`.
 
+### Community sentiment (optional, free)
+
+`moi collect social` shells out to a pinned checkout of the
+[last30days](https://github.com/mvanhorn/last30days-skill) research engine for
+Reddit/HN/StockTwits/GitHub sentiment on holdings and top candidates (keyless):
+
+```bash
+git clone --branch v3.19.0 --depth 1 \
+  https://github.com/mvanhorn/last30days-skill ~/.moi/last30days-skill
+```
+
+Without the checkout the collector logs a warning and skips — nothing else breaks.
+Knobs (cadence, ticker cap, source restriction) live under `social:` in
+`config/settings.yaml`. To bump the pinned version, `git fetch --tags && git checkout
+v3.x.y` in that directory — the collector validates the export's `schema_version` and
+skips a run rather than store misparsed evidence.
+
+### Trading outside moi (IB portal)
+
+You can trade directly in the IB portal / TWS — the decision journal follows
+silently. The nightly job snapshots the account (when TWS/Gateway is reachable),
+diffs consecutive snapshots, and records any change moi's own orders don't explain
+(`moi collect broker` runs it on demand). Detected moves are matched to a recent
+APPROVED suggestion when one exists; otherwise they're tracked as UNADVISED and
+marked to market vs SPY just like queue decisions. Practical notes:
+
+- Leave TWS or IB Gateway running at the nightly collect (22:00) so snapshots land
+  daily; with daily snapshots the detection date ≈ the trade date. After a gap the
+  next snapshot still catches everything — the window is just wider and the
+  mark-to-market baseline is the detection date, not the (unknown) trade date.
+- Fill prices are estimates: avg-cost algebra for buys, the latest close for sells.
+- `moi watch` raises a one-time `external_move` alert per detected unadvised move.
+
 ## 3. Interactive Brokers
 
 1. Install **Trader Workstation** (or IB Gateway) and log in.

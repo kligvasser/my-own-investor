@@ -35,7 +35,8 @@ ROLES = {
     "120 words max.",
     "analyst": _BASE
     + " Role: equity analyst. You receive the FULL weekly signal bundle (scores, holdings, "
-    "whales, insiders, macro, prediction markets, headlines) plus the proposed actions. "
+    "whales, insiders, macro, prediction markets, headlines, community sentiment) plus the "
+    "proposed actions. "
     "For EACH action, write a 2-3 sentence direction-aware thesis: for BUY/ADD explain the "
     "entry case; for TRIM/SELL explain the exit case (score decay, deteriorating signals, "
     "better uses of the weight). Ground every claim in the bundle. "
@@ -49,7 +50,8 @@ ROLES = {
     "risk": _BASE
     + " Role: risk officer. You receive the FULL weekly signal bundle and the proposed "
     "actions LAST, so judge each action only after weighing every signal: score strength, "
-    "insider tape, whale positioning, macro regime, prediction-market odds, headlines. "
+    "insider tape, whale positioning, macro regime, prediction-market odds, headlines, "
+    "community sentiment. "
     "For EACH action output exactly one line "
     "'- TICKER: strong|moderate|weak — one-sentence reason', where strong = multiple "
     "independent signals agree, moderate = signals mixed or thin, weak = signals "
@@ -57,11 +59,14 @@ ROLES = {
     "exit": _BASE
     + " Role: exit reviewer for currently-held positions. For EACH held ticker listed, "
     "weigh the sell side of the ledger against the full bundle: score rank and trend, "
-    "insider selling, whale trims, macro/odds shifts, adverse headlines. Output exactly "
+    "insider selling, whale trims, macro/odds shifts, adverse headlines, souring community "
+    "sentiment. Output exactly "
     "one line '- TICKER: KEEP|WATCH|EXIT — one-sentence reason'. Use EXIT only when "
     "several signals independently deteriorated; WATCH when one meaningful signal turned.",
     "pm": _BASE + " Role: portfolio manager. Write the executive summary: regime, top actions "
-    "(both entries and exits) with one-line rationale, biggest risk this month. 150 words max.",
+    "(both entries and exits) with one-line rationale, biggest risk this month. If the "
+    "decision review contains judged outcomes, close with the single clearest lesson from "
+    "them (e.g. 'our weak-confidence approvals keep lagging'). 150 words max.",
 }
 
 

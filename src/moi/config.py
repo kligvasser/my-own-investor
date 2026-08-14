@@ -38,6 +38,21 @@ class IBKRSettings(BaseSettings):
     readonly: bool = True  # Phase 0: never place orders
 
 
+class SocialSettings(BaseSettings):
+    """Community-sentiment collector (pinned last30days engine) settings."""
+
+    enabled: bool = True
+    # Pinned checkout of mvanhorn/last30days-skill (external tool, minutes per ticker).
+    engine_dir: Path = Path.home() / ".moi" / "last30days-skill"
+    top_n: int = 12  # matches the portfolio top_n so every target name has coverage
+    max_tickers: int = 18  # hard cap per collect run
+    cadence_days: int = 6  # skip tickers refreshed within this window (nightly stays cheap)
+    per_ticker_timeout: int = 420  # seconds before a hung engine run is killed
+    # Optional comma-separated source restriction (engine --search), e.g.
+    # "reddit,hackernews,stocktwits". Empty = engine default (all available sources).
+    sources: str = ""
+
+
 class _YamlSource(PydanticBaseSettingsSource):
     """Settings source for the layered YAML files (committed defaults + local overrides)."""
 
@@ -86,6 +101,8 @@ class Settings(BaseSettings):
     db_path: Path = DATA_DIR / "moi.duckdb"
 
     ibkr: IBKRSettings = Field(default_factory=IBKRSettings)
+
+    social: SocialSettings = Field(default_factory=SocialSettings)
 
     # SEC EDGAR requires a contact identity ("Name email") on every request.
     # Set MOI_EDGAR_IDENTITY in .env — collectors refuse to run without it.

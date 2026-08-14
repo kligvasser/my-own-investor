@@ -4,9 +4,10 @@
 numbers-only report (used in tests and as a degraded mode).
 
 Ordering contract: every signal digest (holdings, whales, macro, prediction markets,
-news) is assembled into one bundle BEFORE any AI assessment runs, and every agent
-receives that full bundle — so theses, bear cases, confidence grades and the holdings
-exit review are always judgments over the complete picture, never over a single feed.
+news, community sentiment) is assembled into one bundle BEFORE any AI assessment runs,
+and every agent receives that full bundle — so theses, bear cases, confidence grades and
+the holdings exit review are always judgments over the complete picture, never over a
+single feed.
 """
 
 from __future__ import annotations
@@ -23,7 +24,14 @@ from moi.ingest.quality import check_freshness
 from moi.logging import get_logger
 from moi.ml.composite import latest_scores
 from moi.ml.portfolio import TargetPortfolio, build_portfolio
-from moi.report.digests import holdings_digest, news_digest, trends_digest, whale_digest
+from moi.report.decisions import decisions_digest
+from moi.report.digests import (
+    holdings_digest,
+    news_digest,
+    social_digest,
+    trends_digest,
+    whale_digest,
+)
 from moi.report.html import render_html
 from moi.report.suggestions import (
     Action,
@@ -66,11 +74,20 @@ def run_weekly(
     positions_known = current is not None
 
     # ---- 1. Gather EVERY signal before any action assessment -----------------------
+    focus = sorted(set(target) | set(held))
     whales = whale_digest(con)
     trends = trends_digest(con)
-    news = news_digest(con, sorted(set(target) | set(held)))
+    news = news_digest(con, focus)
+    social = social_digest(con, focus)
+    # The weekly snapshot just landed (current_universe_weights) — fold in any trades
+    # made outside moi before the decision review is written.
+    from moi.ingest.moves import detect_external_moves, match_moves_to_suggestions
+
+    detect_external_moves(con)
+    match_moves_to_suggestions(con)
+    decisions = decisions_digest(con)
     holdings = holdings_digest(con, held, all_scores, target)
-    bundle = _signal_bundle(portfolio, holdings, whales, trends, news)
+    bundle = _signal_bundle(portfolio, holdings, whales, trends, news, social, decisions)
 
     # ---- 2. Candidate actions (deterministic target-vs-current diff) ---------------
     actions = diff_actions(target, held)
@@ -143,6 +160,8 @@ def run_weekly(
         whales_txt=whales_txt,
         whales=whales,
         trends=trends,
+        social=social,
+        decisions=decisions,
     )
     REPORTS_DIR.mkdir(exist_ok=True)
     iso = week.isocalendar()
@@ -155,7 +174,13 @@ def run_weekly(
 
 
 def _signal_bundle(
-    portfolio: TargetPortfolio, holdings: str, whales: str, trends: str, news: str
+    portfolio: TargetPortfolio,
+    holdings: str,
+    whales: str,
+    trends: str,
+    news: str,
+    social: str,
+    decisions: str,
 ) -> str:
     """Every signal the pipeline collected, as one prompt block handed to each agent."""
     ranking = "\n".join(
@@ -169,6 +194,8 @@ def _signal_bundle(
             f"### Whales & insiders\n{whales}",
             f"### Macro & prediction markets\n{trends}",
             f"### Recent headlines\n{news}",
+            f"### Community & social sentiment\n{social}",
+            f"### Decision review (our past approvals/rejections, marked to market)\n{decisions}",
         ]
     )
 
@@ -189,6 +216,8 @@ def _render_markdown(
     whales_txt: str,
     whales: str,
     trends: str,
+    social: str,
+    decisions: str,
 ) -> str:
     lines = [
         f"# Weekly report — week ending {week.date()}",
@@ -296,6 +325,8 @@ def _render_markdown(
         ]
     lines += ["## Whale watch", "", whales_txt or "", "", whales, ""]
     lines += ["## Trends", "", trends, ""]
+    lines += ["## Community pulse", "", social, ""]
+    lines += ["## Decision review", "", decisions, ""]
     return "\n".join(lines)
 
 

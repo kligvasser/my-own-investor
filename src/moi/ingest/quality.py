@@ -36,6 +36,8 @@ CHECKS: list[FreshnessCheck] = [
     ),
     FreshnessCheck("news_items", "published_at", max_age_days=5),
     FreshnessCheck("macro_series", "date", max_age_days=45, optional=True),
+    # Weekly cadence + slack: only flag when the whole sweep stopped happening.
+    FreshnessCheck("social_signals", "collected_at", max_age_days=10, optional=True),
 ]
 
 

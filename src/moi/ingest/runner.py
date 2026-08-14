@@ -19,9 +19,11 @@ def collect_everything(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
     from moi.ingest.edgar_13f import collect_13f
     from moi.ingest.edgar_form4 import collect_form4
     from moi.ingest.macro import collect_macro
+    from moi.ingest.moves import sync_broker_moves
     from moi.ingest.news import collect_news
     from moi.ingest.polymarket import collect_polymarket
     from moi.ingest.prices import collect_prices
+    from moi.ingest.social import collect_social
 
     settings = get_settings()
 
@@ -36,6 +38,13 @@ def collect_everything(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
         ("polymarket", lambda: collect_polymarket(con)),
         ("news", lambda: collect_news(con)),
         ("macro", lambda: collect_macro(con)),
+        # After prices (fresh closes size the estimates): snapshot the account when
+        # TWS is up, diff vs the previous snapshot, and record any trade made outside
+        # moi so the decision journal follows the IB portal silently.
+        ("broker", lambda: sync_broker_moves(con)),
+        # Last: slowest step (external last30days engine, minutes per ticker) — its
+        # per-ticker cadence window keeps most nightly runs a no-op.
+        ("social", lambda: collect_social(con)),
     ]
     results: list[tuple[str, str]] = []
     for name, fn in steps:

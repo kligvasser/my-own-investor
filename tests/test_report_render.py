@@ -59,6 +59,8 @@ def _markdown() -> str:
         whales_txt="",
         whales="whale facts",
         trends="trend facts",
+        social="- VRT: [reddit] community facts",
+        decisions="- 2026-07-01 APPROVED BUY VRT: good",
     )
 
 
@@ -87,6 +89,8 @@ def test_markdown_holdings_review_without_positions() -> None:
         whales_txt="",
         whales="",
         trends="",
+        social="",
+        decisions="",
     )
     assert "No changes proposed this week." in text
     assert "positions unavailable" in text

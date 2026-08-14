@@ -6,9 +6,13 @@ compute them. That keeps every number in the report reproducible.
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import datetime, timedelta
 
 import duckdb
+
+from moi.ingest.social import CLEAN_STATUSES
 
 
 def whale_digest(con: duckdb.DuckDBPyConnection) -> str:
@@ -155,6 +159,145 @@ def holdings_digest(
             f"insider net sells {net}{gain_txt}"
         )
     return "\n".join(lines)
+
+
+def social_digest(con: duckdb.DuckDBPyConnection, tickers: list[str], days: int = 30) -> str:
+    """Top community/social items per ticker (last30days engine), with honest coverage.
+
+    A source that failed during collection is reported as a coverage gap — never
+    conflated with "the community isn't talking about this".
+    """
+    if not tickers:
+        return "No tickers to report community sentiment for."
+    placeholders = ", ".join("?" for _ in tickers)
+    runs = {
+        t: (status, run_at)
+        for t, status, run_at in con.execute(
+            f"""
+            SELECT ticker, max_by(source_status, run_at), max(run_at)
+            FROM social_runs WHERE ok AND ticker IN ({placeholders})
+            GROUP BY ticker
+            """,
+            tickers,
+        ).fetchall()
+    }
+    if not runs:
+        return "No community/social data collected yet (run `moi collect social`)."
+
+    since = datetime.now() - timedelta(days=days)
+    rows = con.execute(
+        f"""
+        SELECT s.ticker, s.source, s.title, s.engagement, s.published_at,
+               s.relevance_score, u.name
+        FROM social_signals s
+        LEFT JOIN universe u ON u.ticker = s.ticker
+        WHERE s.ticker IN ({placeholders})
+          AND (s.published_at IS NULL OR s.published_at > ?)
+        ORDER BY s.ticker, s.relevance_score DESC NULLS LAST
+        """,
+        [*tickers, since],
+    ).fetchall()
+    by_ticker: dict[str, list[tuple[str, str, str | None, datetime | None]]] = {}
+    for ticker, source, title, engagement_json, published, _score, name in rows:
+        if not _on_topic(title, ticker, name):
+            continue
+        bucket = by_ticker.setdefault(ticker, [])
+        if len(bucket) < 4:
+            bucket.append((source, title, engagement_json, published))
+
+    lines = [f"Community & social sentiment, last {days} days (engagement-ranked):"]
+    for ticker in tickers:
+        run = runs.get(ticker)
+        if run is None:
+            lines.append(f"- {ticker}: not yet collected.")
+            continue
+        status_json, run_at = run
+        status = json.loads(status_json or "{}")
+        gaps = sorted(s for s, st in status.items() if st not in CLEAN_STATUSES)
+        gap_txt = f" (coverage gaps: {', '.join(gaps)})" if gaps else ""
+        age = (datetime.now() - run_at).days if run_at else None
+        age_txt = f" (data {age}d old)" if age is not None and age > 10 else ""
+        items = by_ticker.get(ticker, [])
+        if not items:
+            lines.append(f"- {ticker}: no community discussion found{gap_txt}{age_txt}.")
+            continue
+        lines.append(f"- {ticker}{gap_txt}{age_txt}:")
+        for source, title, engagement_json, published in items:
+            parts = [_top_counter(engagement_json), f"{published:%b %d}" if published else ""]
+            meta = ", ".join(p for p in parts if p)
+            if len(title) > 160:
+                title = title[:157] + "..."
+            lines.append(f"    - [{source}] {title}" + (f" ({meta})" if meta else ""))
+    return "\n".join(lines)
+
+
+# Name tokens too generic to identify a company on their own ("Ultra Clean Holdings"
+# must not match every post containing "ultra"). Best-effort list, tuned on real sweeps.
+_GENERIC_NAME_TOKENS = {
+    "applied",
+    "clean",
+    "communications",
+    "computer",
+    "corporation",
+    "devices",
+    "digital",
+    "energy",
+    "global",
+    "group",
+    "holding",
+    "holdings",
+    "industries",
+    "innovation",
+    "international",
+    "materials",
+    "micro",
+    "network",
+    "networks",
+    "power",
+    "solutions",
+    "semiconductor",
+    "semiconductors",
+    "super",
+    "system",
+    "systems",
+    "technologies",
+    "technology",
+    "ultra",
+}
+
+
+def _on_topic(title: str, ticker: str, name: str | None) -> bool:
+    """Drop keyword-collision junk (a Python-profiling HN post matched to UCTT).
+
+    The engine's relevance score is unreliable at small-cap scale (it rescues junk),
+    so the title itself must name the company: the ticker as an uppercase word
+    (FORM/LITE/ONTO are English words — a lowercase match means nothing), a $cashtag,
+    a distinctive name token, or the name's leading words as a phrase ("ultra clean
+    holdings", "onto innovation" — for names made entirely of generic words).
+    """
+    if re.search(rf"\${re.escape(ticker)}\b", title, re.IGNORECASE):
+        return True
+    if re.search(rf"\b{re.escape(ticker)}\b", title):
+        return True
+    lower = title.lower()
+    words = re.findall(r"[a-z0-9]+", (name or "").lower())
+    for token in words:
+        if len(token) >= 5 and token not in _GENERIC_NAME_TOKENS and token in lower:
+            return True
+    return len(words) >= 2 and " ".join(words[:3]) in lower
+
+
+def _top_counter(engagement_json: str | None) -> str:
+    """Largest native engagement counter as compact text, e.g. 'score 1,432'."""
+    try:
+        counters = json.loads(engagement_json or "{}")
+    except ValueError:
+        return ""
+    numeric = {k: v for k, v in counters.items() if isinstance(v, (int, float)) and v > 0}
+    if not numeric:
+        return ""
+    key, value = max(numeric.items(), key=lambda kv: kv[1])
+    return f"{key} {value:,.0f}"
 
 
 def news_digest(con: duckdb.DuckDBPyConnection, tickers: list[str], days: int = 10) -> str:

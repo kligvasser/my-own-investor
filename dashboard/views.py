@@ -592,7 +592,111 @@ def _loads(raw: object) -> dict:
 # --------------------------------------------------------------------------- #
 @page
 def journal() -> None:
+    from moi.report.decisions import (
+        BENCHMARK,
+        decision_outcomes,
+        external_outcomes,
+        scorecard,
+    )
+
     st.title("Journal")
+
+    st.subheader("Decision scorecard")
+    st.caption(
+        f"Every approved/rejected suggestion, marked to market against {BENCHMARK} from its "
+        "decision date. An approval is *good* when the name has since beaten "
+        f"{BENCHMARK}; a rejection is *good* when the name has since lagged it "
+        "(the miss you dodged). Inaction is judged as strictly as action. Trades made "
+        "directly in the IB portal are detected from nightly account snapshots and "
+        "scored the same way (UNADVISED rows)."
+    )
+    with read_connection() as con:
+        outcomes = sorted(
+            decision_outcomes(con) + external_outcomes(con), key=lambda o: o.decided_at
+        )
+    if not outcomes:
+        st.info(
+            "No decisions yet. Approve or reject suggestions in the queue — or trade in "
+            "the IB portal — and every decision lands here with its forward alpha so "
+            "your own hit rate builds over time."
+        )
+    else:
+        card = scorecard(outcomes)
+        good_a, n_a = card["approval_hits"]
+        good_r, n_r = card["rejection_hits"]
+        avg_a = card["avg_approval_alpha"]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Decisions", f"{card['total']}", f"{card['too_early']} awaiting verdict")
+        c2.metric("Approvals right", f"{good_a}/{n_a}" if n_a else "—")
+        c3.metric("Rejections right", f"{good_r}/{n_r}" if n_r else "—")
+        c4.metric("Avg approval alpha", f"{avg_a * 100:+.1f}pp" if avg_a is not None else "—")
+
+        table = pd.DataFrame(
+            [
+                {
+                    "decided": o.decided_at.date(),
+                    "decision": o.status,
+                    "action": o.action,
+                    "ticker": o.ticker,
+                    "confidence": o.confidence,
+                    "entry": o.baseline_price,
+                    "now": o.latest_price,
+                    "return": o.ticker_ret,
+                    BENCHMARK: o.bench_ret,
+                    "alpha pp": o.alpha * 100 if o.alpha is not None else None,
+                    "verdict": o.verdict,
+                }
+                for o in reversed(outcomes)
+            ]
+        )
+        st.dataframe(
+            table.style.format(
+                {
+                    "entry": "${:.2f}",
+                    "now": "${:.2f}",
+                    "return": "{:+.1%}",
+                    BENCHMARK: "{:+.1%}",
+                    "alpha pp": "{:+.1f}",
+                },
+                na_rep="—",
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+
+        # Sign-normalized (decision_alpha) so up is always a good call, whatever the
+        # action/decision combination. Okabe-Ito pair (CVD-safe); the verdict also
+        # rides the legend, tooltip, and table — never color alone.
+        from moi.report.decisions import decision_alpha
+
+        judged = [o for o in outcomes if o.alpha is not None]
+        if judged:
+            plot = pd.DataFrame(
+                [
+                    {
+                        "decision": f"{o.decided_at:%y-%m-%d} {o.status[:3]} {o.action} {o.ticker}",
+                        "decision alpha (pp)": decision_alpha(o) * 100,
+                        "verdict": o.verdict,
+                    }
+                    for o in judged
+                ]
+            )
+            fig = px.bar(
+                plot,
+                x="decision",
+                y="decision alpha (pp)",
+                color="verdict",
+                color_discrete_map={
+                    "good": "#009E73",
+                    "bad": "#D55E00",
+                    "wash": "#8C8C8C",
+                    "too-early": "#8C8C8C",
+                },
+                title=f"Decision alpha vs {BENCHMARK} — approvals earn it, rejections dodge it",
+            )
+            fig.update_layout(xaxis_title=None, legend_title=None)
+            st.plotly_chart(fig, width="stretch")
+
     st.subheader("Suggestions")
     statuses = ["PENDING", "APPROVED", "REJECTED", "SNOOZED", "SUPERSEDED", "EXECUTED"]
     pick = st.multiselect("Status", statuses, default=statuses)

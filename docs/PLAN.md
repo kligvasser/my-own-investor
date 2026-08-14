@@ -103,14 +103,16 @@ Seven Python packages in a monorepo (`src/moi/`): `ingest`, `features`, `ml`, `b
 | Congress trades (Pelosi et al.) | [Quiver Quantitative](https://www.quiverquant.com/congresstrading/) API or [Unusual Whales](https://unusualwhales.com/politics) API | Paid tier (~$10–75/mo) | STOCK Act disclosures, 30–45 day lag |
 | Prediction markets | [Polymarket Gamma API](https://docs.polymarket.com/api-reference/introduction) (public, free) + CLOB price history | Free REST | Fed cuts, tariffs, elections, AI-regulation odds as macro features |
 | News & sentiment | RSS/company PR + earnings-call transcripts; Claude summarizes/scores | Free/LLM | Sector-specific: hyperscaler capex news is the key macro driver for this universe |
+| Community sentiment | [last30days](https://github.com/mvanhorn/last30days-skill) engine (pinned checkout): Reddit, HN, StockTwits, GitHub | Free, keyless | Engagement-ranked evidence per ticker; per-source outcomes stored so a failed source is never read as silence; an on-topic title gate drops keyword-collision junk |
 | Macro | FRED (rates, PMI), hyperscaler capex from 10-Qs | Free | Capex trend = the theme's tide |
 
 ### 4.2 Storage
 
 - **DuckDB + Parquet** (single-file analytics DB, zero ops, pandas/polars-native).
 - Tables: `prices_daily`, `fundamentals_q`, `filings_13f`, `congress_trades`,
-  `insider_form4`, `polymarket_series`, `news_items`, `features_weekly`,
-  `signals`, `suggestions`, `orders`, `portfolio_snapshots`, `report_runs`.
+  `insider_form4`, `polymarket_series`, `news_items`, `social_signals`,
+  `social_runs`, `features_weekly`, `signals`, `suggestions`, `orders`,
+  `portfolio_snapshots`, `external_moves`, `report_runs`.
 - Every collector is idempotent (`run_id`, upsert by natural key) so weekly re-runs are safe.
 
 ## 5. Feature engineering
@@ -178,10 +180,14 @@ mode). Multi-agent design inspired by [TradingAgents](https://github.com/TauricR
 | **Portfolio manager** | merges all inputs → final action list with sizes, rationale, confidence; queues for approval |
 
 **Ordering contract:** every signal digest (holdings, whales/insiders, macro,
-prediction markets, news) is assembled into one bundle *before* any agent runs, and
-every agent receives that full bundle with the proposed actions listed last — so
-theses, bear cases, confidence grades, and exit verdicts are always judgments over
-the complete picture, never over a single feed.
+prediction markets, news, community sentiment, decision review) is assembled into one
+bundle *before* any agent runs, and every agent receives that full bundle with the
+proposed actions listed last — so theses, bear cases, confidence grades, and exit
+verdicts are always judgments over the complete picture, never over a single feed.
+
+**Feedback loop:** the bundle's decision-review section replays every past
+approval/rejection with its forward alpha vs SPY, so the agents (and the PM summary
+in particular) see how their earlier calls actually resolved before judging new ones.
 
 **Weekly run (Sat 09:00):** collect → features → ML → signal bundle → agents →
 report → dashboard + notification. **Urgent watcher (daily 17:30 ET, ~2 min):** checks triggers — holding moves
@@ -199,6 +205,10 @@ pushes an alert.
 4. Hard safety rails in code (not in the LLM): whitelist of tradable tickers (the universe),
    max order value, max daily total, no shorting/derivatives in v1, kill switch, and the
    executor refuses anything not present in an approved suggestion row.
+5. Executing in the IB portal instead of `moi execute` is fully supported: nightly
+   snapshot diffs detect the fill, match it to the approved suggestion (upgrading it
+   to EXECUTED at the estimated price), and unmatched trades are journaled as
+   UNADVISED — either way the decision scorecard judges the outcome vs SPY.
 
 ## 9. Dashboard
 
@@ -226,7 +236,12 @@ grouped into three sections:
 5. **Holdings X-ray** — frozen-weights book behavior: growth vs SPY/QQQ/SMH,
    beta/vol/Sharpe/drawdown per holding, return contribution, correlation heatmap,
    computed plain-language insights (concentration, lockstep pairs, dead weight)
-6. **Journal** — every suggestion, decision, and order ever made (auditability)
+6. **Journal** — decision scorecard first: every approved/rejected suggestion marked
+   to market against SPY from its decision date (approvals judged by the alpha they
+   earned, rejections by the alpha they dodged — inaction judged as strictly as
+   action), with hit-rate tiles and a per-decision alpha chart. Trades made directly
+   in the IB portal are detected from nightly snapshot diffs and scored identically
+   (UNADVISED rows). Then the raw suggestion and order journals (auditability)
 
 **Research**
 7. **Candidates** — ranked universe table with scorer inputs, held-ticker markers

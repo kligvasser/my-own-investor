@@ -190,6 +190,43 @@ def collect_macro_cmd() -> None:
     typer.secho(f"Upserted {written} macro points.", fg=typer.colors.GREEN)
 
 
+@collect_app.command("broker")
+def collect_broker_cmd() -> None:
+    """Snapshot the IBKR account and record trades made outside moi (position diff)."""
+    from moi.db import connect
+    from moi.ingest.moves import sync_broker_moves
+
+    detected = sync_broker_moves(connect())
+    typer.secho(
+        f"{detected} external move(s) detected." if detected else "No external moves.",
+        fg=typer.colors.GREEN,
+    )
+
+
+_TICKERS_ARGUMENT = typer.Argument(
+    None, help="Explicit tickers (default: holdings + top-scored candidates)."
+)
+
+
+@collect_app.command("social")
+def collect_social_cmd(
+    tickers: list[str] = _TICKERS_ARGUMENT,
+    force: bool = typer.Option(False, "--force", help="Ignore the cadence window; re-collect."),
+) -> None:
+    """Community sentiment via the last30days engine (slow: minutes per ticker)."""
+    from moi.db import connect
+    from moi.ingest.social import collect_social, engine_install_hint, engine_script
+
+    settings = get_settings().social
+    if engine_script(settings.engine_dir) is None:
+        typer.secho(engine_install_hint(settings.engine_dir), fg=typer.colors.RED)
+        raise typer.Exit(1)
+    written = collect_social(
+        connect(), tickers=[t.upper() for t in tickers] if tickers else None, force=force
+    )
+    typer.secho(f"Stored {written} community/social items.", fg=typer.colors.GREEN)
+
+
 @collect_app.command("all")
 def collect_all_cmd() -> None:
     """Run every collector in sequence (nightly job). Failures don't abort the run."""
