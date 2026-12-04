@@ -398,7 +398,7 @@ account-level risk control. The ranking still proposes; these layers decide.
   shadow book, and named when they break a cap. Ops: missed-week SOS, re-announce,
   collection heartbeat, busy-database counting, two-day threshold for flaky sources,
   log rotation, dashboard restart throttle; Telegram refusals fall back to plain text
-  and never block the outbox; account numbers and amounts masked. Tests 291 → 322.
+  and never block the outbox; account numbers and amounts masked. Tests 291 → 323.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has
