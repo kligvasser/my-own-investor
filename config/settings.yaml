@@ -10,7 +10,7 @@ ibkr:
   host: 127.0.0.1
   port: 7497        # TWS paper. IB Gateway paper = 4002. Live = 7496 / 4001.
   client_id: 17
-  readonly: true    # Phase 0: connection is read-only; no orders possible.
+  readonly: true    # moi refuses to place any order while true (MOI_IBKR__READONLY=false to trade)
 
 # Community-sentiment collector (`moi collect social`) — shells out to a pinned
 # checkout of the last30days research engine (Reddit/HN/StockTwits/GitHub, keyless).

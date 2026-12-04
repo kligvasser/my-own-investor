@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -118,6 +119,10 @@ def test_social_topic() -> None:
 
 def test_social_digest(db) -> None:
     items, status, window = parse_export(EXPORT, ticker="VRT")
+    # The digest shows the last 30 days of wall-clock time; the fixture's fixed dates
+    # would age out of it, so restamp them as recent.
+    recent = datetime.now() - timedelta(days=2)
+    items = [replace(i, published_at=recent) if i.published_at else i for i in items]
     upsert_items(db, items)
     record_run(db, "VRT", window_days=window, source_status=status, results=len(items), ok=True)
     # SMCI ran cleanly but found nothing; ANET was never collected.

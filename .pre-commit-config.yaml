@@ -4,15 +4,18 @@ repos:
     hooks:
       - id: gitleaks   # blocks commits containing API keys / tokens (public repo)
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.6.9
+    rev: v0.15.20
     hooks:
-      - id: ruff
+      - id: ruff-check
         args: [--fix]
       - id: ruff-format
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.11.2
+  - repo: local
     hooks:
+      # Runs in the project environment: a strict type check needs the real
+      # dependencies installed, which an isolated hook environment does not have.
       - id: mypy
-        additional_dependencies: [pydantic, types-PyYAML]
-        args: [--config-file=pyproject.toml]
+        name: mypy
+        entry: python -m mypy src/moi
+        language: system
+        types: [python]
         pass_filenames: false

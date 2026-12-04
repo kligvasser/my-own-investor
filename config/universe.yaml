@@ -1,5 +1,5 @@
 # Seed investment universe — hand-curated (Phase 0). The automated screener (Phase 2)
-# will maintain this list against the rules in docs/PLAN.md §2. Tickers here are the
+# will maintain this list against the rules in docs/PLAN.md §2 (original design). Tickers here are the
 # starting candidate pool for the theme: growth-driven small/mid-cap hardware for
 # computing, data centers, and connectivity.
 #
@@ -9,8 +9,31 @@
 benchmarks:
   - {ticker: SPY,  name: "S&P 500 ETF"}
   - {ticker: QQQ,  name: "Nasdaq 100 ETF"}
-  - {ticker: SMH,  name: "VanEck Semiconductor ETF"}
+  # tradable: the system may propose trimming/holding it (it is the AI/tech cluster proxy).
+  - {ticker: SMH,  name: "VanEck Semiconductor ETF", tradable: true, role: theme}
   - {ticker: SOXX, name: "iShares Semiconductor ETF"}
+
+# Diversified core (config/core.yaml): ETFs the monthly rotation chooses among. They are
+# tradable but never enter the stock ranking. `role: cash` marks the T-bill parking ETF.
+core_etfs:
+  - {ticker: XLK,  name: "Technology sector"}
+  - {ticker: XLF,  name: "Financials sector"}
+  - {ticker: XLE,  name: "Energy sector"}
+  - {ticker: XLV,  name: "Health care sector"}
+  - {ticker: XLI,  name: "Industrials sector"}
+  - {ticker: XLP,  name: "Consumer staples sector"}
+  - {ticker: XLU,  name: "Utilities sector"}
+  - {ticker: XLY,  name: "Consumer discretionary sector"}
+  - {ticker: XLB,  name: "Materials sector"}
+  - {ticker: XLRE, name: "Real estate sector"}
+  - {ticker: XLC,  name: "Communication services sector"}
+  - {ticker: EFA,  name: "Developed markets ex-US"}
+  - {ticker: EEM,  name: "Emerging markets"}
+  - {ticker: GLD,  name: "Gold"}
+  - {ticker: DBC,  name: "Broad commodities"}
+  - {ticker: TLT,  name: "20+ year Treasuries"}
+  - {ticker: IEF,  name: "7-10 year Treasuries"}
+  - {ticker: BIL,  name: "1-3 month Treasury bills", role: cash}
 
 sub_sectors:
   ai_compute_silicon:

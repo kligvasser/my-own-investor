@@ -2,14 +2,16 @@
 
 Design: the quant pipeline computes every number; agents only *narrate and critique*
 the digests they're handed. No agent has tools, database access, or the ability to
-place orders — they turn validated data into readable judgment. One call per section
-keeps weekly LLM cost to a few cents.
+place orders (see ``_NO_TOOLS``) — they turn validated data into readable judgment.
+One call per section keeps weekly LLM cost to a few cents.
 
 If the Claude CLI is unavailable, each call degrades to a stub note so the weekly
 report still ships (numbers intact, narrative missing).
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 import anyio
 
@@ -18,9 +20,12 @@ from moi.logging import get_logger
 log = get_logger(__name__)
 
 _BASE = (
-    "You are part of 'my-own-investor', a personal portfolio copilot for a small/mid-cap "
-    "hardware universe (computing, data centers, connectivity). Mid-horizon (months-years) "
-    "discipline. Write tight, concrete prose for the weekly report — no hedging boilerplate, "
+    "You are part of 'my-own-investor', a personal portfolio copilot. The account holds a "
+    "diversified ETF core (a rule-based monthly rotation) and a capped sleeve of small/mid-cap "
+    "hardware stocks (computing, data centers, connectivity). The risk rules, the core "
+    "rotation and the White Swan driver states in the data are computed and final: explain "
+    "them, never argue for overriding them. Mid-horizon (months-years) discipline. Write tight, "
+    "concrete prose for the weekly report — no hedging boilerplate, "
     "no invented numbers: use ONLY figures present in the provided data. Output plain "
     "markdown body text (no top-level heading)."
 )
@@ -70,14 +75,18 @@ ROLES = {
 }
 
 
+# Every model call is text in, text out. ``allowed_tools=[]`` alone only empties the
+# auto-approve list: without ``tools=[]`` the model still gets the full built-in toolset
+# (shell, file access), and without ``setting_sources=[]`` it inherits whatever the
+# user's own Claude settings pre-approve. The prompts carry headlines and social posts,
+# so a model that could act on them would be an injection path to the account.
+_NO_TOOLS: dict[str, Any] = {"tools": [], "allowed_tools": [], "setting_sources": []}
+
+
 async def _ask_async(role: str, prompt: str) -> str:
     from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, TextBlock, query
 
-    options = ClaudeAgentOptions(
-        system_prompt=ROLES[role],
-        max_turns=1,
-        allowed_tools=[],
-    )
+    options = ClaudeAgentOptions(system_prompt=ROLES[role], max_turns=1, **_NO_TOOLS)
     parts: list[str] = []
     async for message in query(prompt=prompt, options=options):
         if isinstance(message, AssistantMessage):
@@ -96,3 +105,58 @@ def ask(role: str, prompt: str) -> str:
     except Exception as exc:
         log.warning("agent_unavailable", role=role, error=str(exc)[:200])
         return f"_({role} narrative unavailable: {type(exc).__name__})_"
+
+
+async def _ask_json_async(
+    system: str, prompt: str, schema: dict[str, Any], model: str
+) -> dict[str, Any] | None:
+    from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
+
+    options = ClaudeAgentOptions(
+        system_prompt=system,
+        model=model,
+        max_turns=3,
+        effort="low",
+        **_NO_TOOLS,
+        output_format={"type": "json_schema", "schema": schema},
+    )
+    out: dict[str, Any] | None = None
+    async for message in query(prompt=prompt, options=options):
+        if isinstance(message, ResultMessage) and not message.is_error:
+            out = message.structured_output
+    return out if isinstance(out, dict) else None
+
+
+async def ask_json_many(
+    system: str, prompts: list[str], schema: dict[str, Any], *, model: str, concurrency: int = 4
+) -> list[dict[str, Any] | None]:
+    """Schema-constrained extraction calls, a few at a time; a failed call yields None.
+
+    For bulk labelling on a cheap model. The model gets no tools and its reply must
+    match ``schema``, so untrusted text in a prompt can at worst produce a wrong label.
+    """
+    import anyio
+
+    results: list[dict[str, Any] | None] = [None] * len(prompts)
+    limiter = anyio.CapacityLimiter(concurrency)
+
+    async def one(index: int, prompt: str) -> None:
+        async with limiter:
+            try:
+                results[index] = await _ask_json_async(system, prompt, schema, model)
+            except Exception as exc:
+                log.warning("extract_call_failed", index=index, error=str(exc)[:200])
+
+    async with anyio.create_task_group() as group:
+        for index, prompt in enumerate(prompts):
+            group.start_soon(one, index, prompt)
+    return results
+
+
+def ask_json(
+    system: str, prompts: list[str], schema: dict[str, Any], *, model: str, concurrency: int = 4
+) -> list[dict[str, Any] | None]:
+    """Synchronous wrapper around :func:`ask_json_many`."""
+    return anyio.run(
+        lambda: ask_json_many(system, prompts, schema, model=model, concurrency=concurrency)
+    )

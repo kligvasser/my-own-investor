@@ -5,7 +5,7 @@ interface; the one with an API key configured is used (Quiver preferred if both)
 With no key configured the collector logs and skips gracefully.
 
 Both transaction date and disclosure date are stored: the 30-45 day disclosure lag is
-itself a feature (PLAN §5), never to be hidden.
+itself a feature (not a copy-trade signal), never to be hidden.
 """
 
 from __future__ import annotations

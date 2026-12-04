@@ -16,6 +16,7 @@ import streamlit as st
 st.set_page_config(page_title="my-own-investor", page_icon="📈", layout="wide")
 
 import mission  # noqa: E402
+import rules  # noqa: E402
 import views  # noqa: E402
 from common import DBBusy, DBMissing, execute_write, q  # noqa: E402
 
@@ -93,6 +94,18 @@ nav = st.navigation(
             st.Page(views.portfolio, title="Portfolio", icon="💼", url_path="portfolio"),
             st.Page(views.xray, title="Holdings X-ray", icon="🔬", url_path="xray"),
             st.Page(views.journal, title="Journal", icon="📓", url_path="journal"),
+        ],
+        "Rules": [
+            st.Page(rules.risk, title="Risk", icon=":material/shield:", url_path="risk"),
+            st.Page(
+                rules.white_swan,
+                title="White Swan",
+                icon=":material/travel_explore:",
+                url_path="swan",
+            ),
+            st.Page(
+                rules.learning, title="Learning loop", icon=":material/school:", url_path="learning"
+            ),
         ],
         "Research": [
             st.Page(views.candidates, title="Candidates", icon="🎯", url_path="candidates"),

@@ -1,0 +1,57 @@
+# Experiments: every rule is a hypothesis with a measurable bar.
+#
+# status:
+#   live    already binding. Rules that only REDUCE risk go live at once; the ledger
+#           still measures what they cost or save.
+#   shadow  logged and scored, not allowed to change an order until it passes its gate
+#           and a human flips it.
+#   retired failed its gate or was replaced (keep the entry: the history is the point).
+#
+# measure.source names the prediction-ledger source that scores the rule. A rule passes
+# when it has at least `min_resolved` scored predictions and `min_hit_rate` of them were
+# right. Changing a status here is a human decision; git history is the experiment log.
+
+experiments:
+  - id: stop-exits
+    status: live
+    started: 2026-12-04
+    hypothesis: A stock that has fallen 20% from its high since purchase does worse than cash over the next 13 weeks.
+    measure: {source: risk_exit, min_resolved: 20, min_hit_rate: 0.50}
+    if_fail: widen the stop or replace it with a trend-based exit
+
+  - id: trend-gate
+    status: live
+    started: 2026-12-04
+    hypothesis: While the theme's trend gate is closed, the theme does worse than cash over the next 13 weeks.
+    measure: {source: trend_gate_closed, min_resolved: 12, min_hit_rate: 0.50}
+    if_fail: loosen the gate (shorter averages or a smaller band)
+
+  - id: core-rotation
+    status: live
+    started: 2026-12-04
+    hypothesis: A top-momentum core ETF above its trend beats the S&P 500 over the next month often enough to justify rotating.
+    measure: {source: core_pick, min_resolved: 30, min_hit_rate: 0.45}
+    if_fail: replace the rotation with a fixed diversified mix (the drawdown ladder stays)
+
+  - id: stock-ranker
+    status: live
+    started: 2026-12-04
+    hypothesis: A stock the ranker picks beats its theme ETF over the next 13 weeks.
+    measure: {source: stock_pick, min_resolved: 20, min_hit_rate: 0.52}
+    if_fail: drop single stocks and hold the theme ETF inside the 30% cap
+
+  - id: white-swan-gate
+    status: shadow
+    started: 2026-12-04
+    hypothesis: A category whose drivers have been negative for two or more weeks lags the S&P 500 over the next 8 weeks.
+    measure: {source: swan_negative, min_resolved: 20, min_hit_rate: 0.55}
+    if_pass: "set mode to binding in config/swan.yaml"
+    if_fail: keep it as commentary only, and prune the driver map with `moi swan study`
+
+  - id: white-swan-tilt
+    status: shadow
+    started: 2026-12-04
+    hypothesis: A category whose drivers are positive beats the S&P 500 over the next 8 weeks.
+    measure: {source: swan_positive, min_resolved: 20, min_hit_rate: 0.55}
+    if_pass: let a positive state break ties between core picks
+    if_fail: never use positive news states for sizing

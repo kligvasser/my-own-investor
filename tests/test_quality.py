@@ -12,6 +12,7 @@ def test_empty_db_states(db) -> None:
     assert states["prices_daily"] == "empty"  # required source
     assert states["congress_trades"] == "skipped"  # optional (needs API key)
     assert states["macro_series"] == "skipped"
+    assert states["news_stories"] == "skipped" and states["swan_states"] == "skipped"
 
 
 def test_fresh_and_stale(db) -> None:
@@ -25,6 +26,24 @@ def test_fresh_and_stale(db) -> None:
     states = {t.table: t.state for t in check_freshness(db)}
     assert states["prices_daily"] == "ok"
     assert states["macro_series"] == "stale"
+
+
+def test_white_swan_stall_is_flagged(db) -> None:
+    """Only real nightly readings count as fresh; backfilled history and unlabelled
+    stories do not hide a stalled job."""
+    db.execute(
+        """INSERT INTO swan_states (as_of, scope, key, state, score, computed_at, backfilled)
+           VALUES (current_date, 'driver', 'rates', 0, 0.0, now(), TRUE),
+                  (current_date - INTERVAL 30 DAY, 'driver', 'rates', 0, 0.0,
+                   now() - INTERVAL 30 DAY, FALSE)"""
+    )
+    db.execute(
+        """INSERT INTO news_stories (story_id, title, published_at, norm_key)
+           VALUES ('s1', 'unlabelled', now(), 'unlabelled')"""
+    )
+    states = {t.table: t.state for t in check_freshness(db)}
+    assert states["swan_states"] == "stale"
+    assert states["news_stories"] == "skipped"  # nothing labelled yet
 
 
 def test_price_gaps_flags_laggards_and_missing(db) -> None:

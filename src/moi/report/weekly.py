@@ -1,17 +1,22 @@
-"""The weekly pipeline: features → scores → signals → actions → assessment → report.
+"""The weekly pipeline: rules decide, agents comment, the report is written.
 
-``run_weekly`` is what the Saturday job executes. With ``with_llm=False`` it produces a
-numbers-only report (used in tests and as a degraded mode).
+``run_weekly`` is what the Saturday job executes. It has three stages:
 
-Ordering contract: every signal digest (holdings, whales, macro, prediction markets,
-news, community sentiment) is assembled into one bundle BEFORE any AI assessment runs,
-and every agent receives that full bundle — so theses, bear cases, confidence grades and
-the holdings exit review are always judgments over the complete picture, never over a
-single feed.
+1. ``plan_week`` — deterministic. The stock ranking proposes a sleeve, the risk rules
+   (``config/risk.yaml``) clamp it, White Swan may block adds when binding, and the
+   diversified core (``config/core.yaml``) fills the rest of the account. The result is
+   a list of actions. No model is involved.
+2. ``assess_actions`` — optional. Agents write a thesis, a bear case and a confidence
+   grade for each action, and review every held position. They read one bundle holding
+   every signal, and they cannot change an action.
+3. Store the suggestions, record this week's claims for the learning loop, render.
+
+With ``with_llm=False`` stage 2 is skipped and the report carries numbers only.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -19,8 +24,12 @@ import duckdb
 import pandas as pd
 
 from moi.config import ROOT
+from moi.core.rotation import CorePlan, core_plan, core_targets, render_core
 from moi.features.store import build_features
+from moi.ingest.moves import detect_external_moves, match_moves_to_suggestions
 from moi.ingest.quality import check_freshness
+from moi.learn.attribution import store_target_book
+from moi.learn.report import record_weekly, render_learning
 from moi.logging import get_logger
 from moi.ml.composite import latest_scores
 from moi.ml.portfolio import TargetPortfolio, build_portfolio
@@ -33,19 +42,178 @@ from moi.report.digests import (
     whale_digest,
 )
 from moi.report.html import render_html
+from moi.report.render import render_markdown, signal_bundle
 from moi.report.suggestions import (
     Action,
     benchmark_overlap,
     current_universe_weights,
     diff_actions,
+    last_snapshot_weights,
     store_suggestions,
+    tradable_etf_weights,
 )
+from moi.risk.engine import RiskReport, apply_policy, assess
+from moi.risk.engine import render as render_risk
+from moi.swan.state import SwanReport, assess_swan, log_states, render_swan
 
 log = get_logger(__name__)
 
 REPORTS_DIR = ROOT / "reports"
 
 CONFIDENCE_LEVELS = {"strong", "moderate", "weak"}
+CHANGES = ("BUY", "SELL", "ADD", "TRIM")
+
+
+@dataclass
+class WeeklyPlan:
+    """What the rules decided this week, before any model is asked to comment."""
+
+    portfolio: TargetPortfolio
+    scores: dict[str, float]
+    held: dict[str, float]  # stock sleeve as the broker (or the last snapshot) shows it
+    held_etfs: dict[str, float]
+    positions_known: bool  # False = broker unreachable; ``held`` is a stale book
+    stale_book_at: datetime | None
+    risk: RiskReport
+    core: CorePlan
+    swan: SwanReport | None
+    target: dict[str, float]  # stock sleeve after the rules
+    etf_target: dict[str, float]
+    actions: list[Action] = field(default_factory=list)  # changes only
+
+    @property
+    def week(self) -> pd.Timestamp:
+        return self.portfolio.week_end
+
+
+@dataclass
+class Narrative:
+    """What the agents wrote. Empty when the report runs without them."""
+
+    summary: str = ""
+    macro: str = ""
+    whales: str = ""
+    exit_review: dict[str, str] = field(default_factory=dict)
+
+
+def _swan(con: duckdb.DuckDBPyConnection) -> SwanReport | None:
+    """This week's White Swan reading, logged. An extra lens must never cost the report."""
+    try:
+        report = assess_swan(con)
+        log_states(con, report)
+        return report
+    except Exception as exc:
+        log.warning("swan_unavailable", error=str(exc)[:200])
+        return None
+
+
+def plan_week(con: duckdb.DuckDBPyConnection, *, top_n: int = 12) -> WeeklyPlan:
+    """Stage 1: ranking → risk rules → White Swan gate → diversified core → actions."""
+    ranked = latest_scores(con)  # full ranking: the holdings review needs every rank
+    portfolio = build_portfolio(con, top_n=top_n, ranked=ranked)
+    scores = {str(t): float(s) for t, s in zip(ranked["ticker"], ranked["score"], strict=True)}
+
+    current = current_universe_weights(con)
+    stale_book_at = None
+    if current is not None:
+        held = current
+    else:
+        # Broker down: judge the last book we saw rather than pretending there is none.
+        fallback = last_snapshot_weights(con)
+        held, stale_book_at = fallback if fallback else ({}, None)
+
+    # The ranking proposes, the policy disposes.
+    risk = assess(con)
+    target, notes = apply_policy({p.ticker: p.weight for p in portfolio.positions}, held, risk)
+
+    # White Swan is shown and logged in shadow mode. Only when binding may a category
+    # that stayed negative block ADDING to it; it never sells and never sizes.
+    swan = _swan(con)
+    blocks = swan.blocks if swan is not None and swan.binding else {}
+    for ticker, reason in blocks.items():
+        have = held.get(ticker, 0.0)
+        if target.get(ticker, 0.0) > have:
+            notes[ticker] = f"adds blocked: {reason}"
+            if have > 0:
+                target[ticker] = have
+            else:
+                target.pop(ticker, None)
+
+    # The core shares the account with the stock sleeve, so it is sized after it.
+    held_etfs = tradable_etf_weights(con)
+    core = core_plan(con)
+    etf_target, etf_notes = core_targets(
+        core, held_etfs, risk, stock_total=sum(target.values()), blocked=blocks
+    )
+    notes.update(etf_notes)
+
+    # A trim a risk rule demands is proposed even when it is small.
+    urgent = {t for t, note in notes.items() if note.startswith("RISK") or "position cap" in note}
+    actions = [
+        a
+        for a in diff_actions(target, held, urgent=urgent)
+        + diff_actions(etf_target, held_etfs, urgent=urgent)
+        if a.action in CHANGES
+    ]
+    for a in actions:
+        a.score = scores.get(a.ticker)
+        a.rule = notes.get(a.ticker)
+    return WeeklyPlan(
+        portfolio=portfolio,
+        scores=scores,
+        held=held,
+        held_etfs=held_etfs,
+        positions_known=current is not None,
+        stale_book_at=stale_book_at,
+        risk=risk,
+        core=core,
+        swan=swan,
+        target=target,
+        etf_target=etf_target,
+        actions=actions,
+    )
+
+
+def assess_actions(plan: WeeklyPlan, bundle: str) -> Narrative:
+    """Stage 2: agents annotate the actions and review the holdings. They decide nothing."""
+    from moi.orchestrator.agents import ask
+
+    action_lines = "\n".join(
+        f"- {a.ticker}: {a.action} {a.current_weight:.1%} -> {a.target_weight:.1%} "
+        f"(score {a.score or 0:.3f})" + (f" [{a.rule}]" if a.rule else "")
+        for a in plan.actions
+    )
+    actions_prompt = (
+        f"{bundle}\n\n### Proposed actions (assess only after weighing ALL signals above)\n"
+        f"{action_lines}"
+    )
+    if plan.actions:
+        thesis = _parse_ticker_lines(ask("analyst", actions_prompt))
+        bear = _parse_ticker_lines(ask("bear", actions_prompt))
+        grades = _parse_ticker_lines(ask("risk", actions_prompt))
+        for a in plan.actions:
+            a.thesis = thesis.get(a.ticker)
+            a.bear_case = bear.get(a.ticker)
+            level, note = _split_verdict(grades.get(a.ticker), CONFIDENCE_LEVELS)
+            if level:
+                a.confidence = level
+            a.risk_note = note
+    out = Narrative()
+    if plan.held:
+        exit_prompt = (
+            f"{bundle}\n\n### Held positions to review "
+            "(judge only after weighing ALL signals above)\n"
+            + "\n".join(f"- {t}" for t in sorted(plan.held))
+        )
+        out.exit_review = _parse_ticker_lines(ask("exit", exit_prompt))
+    out.macro = ask("macro", bundle)
+    out.whales = ask("whales", bundle)
+    out.summary = ask(
+        "pm",
+        f"{actions_prompt}\n\n### Holdings exit review\n"
+        + ("\n".join(f"- {t}: {v}" for t, v in out.exit_review.items()) or "none"),
+    )
+    return out
 
 
 def run_weekly(
@@ -63,271 +231,96 @@ def run_weekly(
             log.info("weekly_collect_step", step=name, outcome=outcome)
     stale = [t.table for t in check_freshness(con) if t.state in ("stale", "empty")]
     build_features(con)
-    ranked = latest_scores(con)  # full ranking — the holdings review needs every rank
-    portfolio = build_portfolio(con, top_n=top_n, ranked=ranked)
-    week = portfolio.week_end
 
-    target = {p.ticker: p.weight for p in portfolio.positions}
-    all_scores = {str(t): float(s) for t, s in zip(ranked["ticker"], ranked["score"], strict=True)}
-    current = current_universe_weights(con)
-    held = current or {}
-    positions_known = current is not None
+    plan = plan_week(con, top_n=top_n)
+    risk_txt = render_risk(plan.risk)
+    core_txt = render_core(plan.core, plan.etf_target)
+    swan_txt = render_swan(plan.swan) if plan.swan is not None else ""
 
-    # ---- 1. Gather EVERY signal before any action assessment -----------------------
-    focus = sorted(set(target) | set(held))
+    # Every signal is gathered before any agent runs, and every agent gets all of it.
+    focus = sorted(set(plan.target) | set(plan.held))
     whales = whale_digest(con)
     trends = trends_digest(con)
     news = news_digest(con, focus)
     social = social_digest(con, focus)
-    # The weekly snapshot just landed (current_universe_weights) — fold in any trades
-    # made outside moi before the decision review is written.
-    from moi.ingest.moves import detect_external_moves, match_moves_to_suggestions
-
+    # The weekly snapshot just landed: fold in trades made outside moi before the
+    # decision review is written.
     detect_external_moves(con)
     match_moves_to_suggestions(con)
     decisions = decisions_digest(con)
-    holdings = holdings_digest(con, held, all_scores, target)
-    bundle = _signal_bundle(portfolio, holdings, whales, trends, news, social, decisions)
+    holdings = holdings_digest(con, plan.held, plan.scores, plan.target)
+    bundle = signal_bundle(
+        plan.portfolio,
+        holdings,
+        whales,
+        trends,
+        news,
+        social,
+        decisions,
+        risk_txt,
+        core_txt,
+        swan_txt,
+    )
+    narrative = assess_actions(plan, bundle) if with_llm else Narrative()
 
-    # ---- 2. Candidate actions (deterministic target-vs-current diff) ---------------
-    actions = diff_actions(target, held)
-    changed = [a for a in actions if a.action in ("BUY", "SELL", "ADD", "TRIM")]
-    for a in changed:
-        a.score = all_scores.get(a.ticker)
+    # The binding rule leads the stored thesis so the approval card shows why.
+    for a in plan.actions:
+        if a.rule:
+            a.thesis = f"[{a.rule}] {a.thesis}" if a.thesis else f"[{a.rule}]"
 
-    # ---- 3. AI assessment — always over the full bundle ----------------------------
-    exit_review: dict[str, str] = {}
-    if with_llm:
-        from moi.orchestrator.agents import ask
-
-        action_lines = "\n".join(
-            f"- {a.ticker}: {a.action} {a.current_weight:.1%} -> {a.target_weight:.1%} "
-            f"(score {a.score or 0:.3f})"
-            for a in changed
-        )
-        actions_prompt = (
-            f"{bundle}\n\n### Proposed actions "
-            f"(assess only after weighing ALL signals above)\n{action_lines}"
-        )
-        if changed:
-            thesis_map = _parse_ticker_lines(ask("analyst", actions_prompt))
-            bear_map = _parse_ticker_lines(ask("bear", actions_prompt))
-            risk_map = _parse_ticker_lines(ask("risk", actions_prompt))
-            for a in changed:
-                a.thesis = thesis_map.get(a.ticker)
-                a.bear_case = bear_map.get(a.ticker)
-                level, note = _split_verdict(risk_map.get(a.ticker), CONFIDENCE_LEVELS)
-                if level:
-                    a.confidence = level
-                a.risk_note = note
-        if held:
-            exit_prompt = (
-                f"{bundle}\n\n### Held positions to review "
-                f"(judge only after weighing ALL signals above)\n"
-                + "\n".join(f"- {t}" for t in sorted(held))
-            )
-            exit_review = _parse_ticker_lines(ask("exit", exit_prompt))
-        macro_txt = ask("macro", bundle)
-        whales_txt = ask("whales", bundle)
-        summary = ask(
-            "pm",
-            f"{actions_prompt}\n\n### Holdings exit review\n"
-            + ("\n".join(f"- {t}: {v}" for t, v in exit_review.items()) or "none"),
-        )
+    # Deltas against a stale book must never reach the queue: sizes would be wrong
+    # for whatever changed since the broker was last reachable.
+    if plan.positions_known:
+        store_suggestions(con, plan.week, plan.actions)
     else:
-        macro_txt, whales_txt, summary = "", "", ""
+        log.warning("suggestions_not_stored", reason="broker unreachable (stale book)")
 
-    # A fresh-build diff (positions unknown) must never reach the queue: its BUYs
-    # start from 0% and would double-buy positions the account already holds.
-    if positions_known:
-        store_suggestions(con, week, changed)
-    else:
-        log.warning("suggestions_not_stored", reason="positions unavailable (TWS down)")
+    # Learning loop: freeze this week's claims, keep the book the rules asked for,
+    # then report how earlier claims turned out.
+    learn_txt = ""
+    try:
+        # Nothing was queued against a stale book, so nothing is claimed from it either.
+        if plan.positions_known:
+            record_weekly(con, plan.actions, plan.core, plan.risk, plan.swan)
+            store_target_book(con, plan.week.date(), {**plan.target, **plan.etf_target})
+        learn_txt = render_learning(con)
+    except Exception as exc:
+        log.warning("learning_unavailable", error=str(exc)[:200])
 
-    # ---- 4. Render ------------------------------------------------------------------
-    text = _render_markdown(
-        week=week,
+    text = render_markdown(
+        week=plan.week,
         stale=stale,
-        summary=summary,
-        portfolio=portfolio,
-        macro_txt=macro_txt,
-        changed=changed,
-        positions_known=positions_known,
-        held=held,
-        exit_review=exit_review,
+        summary=narrative.summary,
+        portfolio=plan.portfolio,
+        macro_txt=narrative.macro,
+        changed=plan.actions,
+        positions_known=plan.positions_known,
+        stale_book_at=plan.stale_book_at,
+        risk_txt=risk_txt,
+        core_txt=core_txt,
+        swan_txt=swan_txt,
+        learn_txt=learn_txt,
+        target=plan.target,
+        held=plan.held,
+        exit_review=narrative.exit_review,
         holdings=holdings,
         etfs=benchmark_overlap(con),
-        whales_txt=whales_txt,
+        whales_txt=narrative.whales,
         whales=whales,
         trends=trends,
         social=social,
         decisions=decisions,
     )
     REPORTS_DIR.mkdir(exist_ok=True)
-    iso = week.isocalendar()
+    iso = plan.week.isocalendar()
     path = REPORTS_DIR / f"{iso.year}-W{iso.week:02d}.md"
     path.write_text(text)
     html_path = path.with_suffix(".html")
     html_path.write_text(render_html(text, title=f"Weekly report {iso.year}-W{iso.week:02d}"))
-    log.info("weekly_report_written", path=str(path), html=str(html_path), suggestions=len(changed))
+    log.info(
+        "weekly_report_written", path=str(path), html=str(html_path), suggestions=len(plan.actions)
+    )
     return path
-
-
-def _signal_bundle(
-    portfolio: TargetPortfolio,
-    holdings: str,
-    whales: str,
-    trends: str,
-    news: str,
-    social: str,
-    decisions: str,
-) -> str:
-    """Every signal the pipeline collected, as one prompt block handed to each agent."""
-    ranking = "\n".join(
-        f"- {p.ticker}: score {p.score:.3f} ({p.sub_sector})" for p in portfolio.positions
-    )
-    return "\n\n".join(
-        [
-            f"### Regime\n{portfolio.regime.name} (gross exposure {portfolio.regime.gross:.0%})",
-            f"### Target ranking (top {len(portfolio.positions)})\n{ranking}",
-            f"### Current holdings\n{holdings}",
-            f"### Whales & insiders\n{whales}",
-            f"### Macro & prediction markets\n{trends}",
-            f"### Recent headlines\n{news}",
-            f"### Community & social sentiment\n{social}",
-            f"### Decision review (our past approvals/rejections, marked to market)\n{decisions}",
-        ]
-    )
-
-
-def _render_markdown(
-    *,
-    week: pd.Timestamp,
-    stale: list[str],
-    summary: str,
-    portfolio: TargetPortfolio,
-    macro_txt: str,
-    changed: list[Action],
-    positions_known: bool,
-    held: dict[str, float],
-    exit_review: dict[str, str],
-    holdings: str,
-    etfs: list[tuple[str, float]],
-    whales_txt: str,
-    whales: str,
-    trends: str,
-    social: str,
-    decisions: str,
-) -> str:
-    lines = [
-        f"# Weekly report — week ending {week.date()}",
-        f"_generated {datetime.now():%Y-%m-%d %H:%M}_",
-        "",
-        "> Model output for personal review — not financial advice.",
-        "",
-    ]
-    if stale:
-        lines += [f"**⚠ data warning:** stale/empty tables: {', '.join(stale)}", ""]
-    if summary:
-        lines += ["## Summary", "", summary, ""]
-    lines += [
-        "## Regime",
-        "",
-        f"**{portfolio.regime.name}** — gross exposure {portfolio.regime.gross:.0%}",
-        "",
-        macro_txt,
-        "",
-        "## Proposed actions"
-        + ("" if positions_known else " (positions unavailable — fresh-build proposal)"),
-        "",
-    ]
-    if changed:
-        lines += [
-            "| action | ticker | now | target | score | confidence |",
-            "|---|---|---|---|---|---|",
-        ]
-        for a in changed:
-            score = f"{a.score:.3f}" if a.score is not None else "—"
-            lines.append(
-                f"| {a.action} | {a.ticker} | {a.current_weight:.1%} | {a.target_weight:.1%} "
-                f"| {score} | {a.confidence} |"
-            )
-        lines.append("")
-        for a in changed:
-            if not (a.thesis or a.bear_case or a.risk_note):
-                continue
-            lines += [
-                f"### {a.action} {a.ticker} — {a.current_weight:.1%} → {a.target_weight:.1%}",
-                "",
-            ]
-            if a.thesis:
-                lines += [f"**Thesis:** {a.thesis}", ""]
-            if a.bear_case:
-                lines += [f"**Bear case:** {a.bear_case}", ""]
-            if a.risk_note:
-                lines += [f"**Risk vet:** {a.risk_note}", ""]
-        if positions_known:
-            lines += [
-                f"{len(changed)} suggestions queued as PENDING — approve via dashboard/CLI.",
-                "",
-            ]
-        else:
-            lines += [
-                "**⚠ NOT queued:** positions were unavailable (TWS down), so these are a "
-                "fresh-build sketch — start TWS and rerun `moi weekly` to get real deltas.",
-                "",
-            ]
-    else:
-        lines += ["No changes proposed this week.", ""]
-
-    lines += ["## Holdings review — sell side", ""]
-    if held:
-        lines += [
-            "_Every held position judged against the full signal bundle (KEEP / WATCH / EXIT)._",
-            "",
-        ]
-        for ticker, weight in sorted(held.items(), key=lambda kv: kv[1], reverse=True):
-            verdict = exit_review.get(ticker)
-            if verdict:
-                lines.append(f"- **{ticker}** ({weight:.1%}): {verdict}")
-            else:
-                lines.append(f"- **{ticker}** ({weight:.1%}): _no review available_")
-        lines += [
-            "",
-            "<details><summary>Holdings signal data</summary>",
-            "",
-            holdings,
-            "",
-            "</details>",
-            "",
-        ]
-    else:
-        lines += [
-            "No universe holdings to review"
-            + ("" if positions_known else " (positions unavailable — TWS down)")
-            + ".",
-            "",
-        ]
-
-    lines += ["## Target portfolio", ""]
-    for p in portfolio.positions:
-        lines.append(f"- {p.ticker}: {p.weight:.1%} ({p.sub_sector}, score {p.score:.3f})")
-    lines += [f"- CASH: {portfolio.cash_weight:.1%}", ""]
-
-    if etfs:
-        held_txt = ", ".join(f"{t} {w:.1%}" for t, w in etfs)
-        lines += [
-            "> **Outside managed sleeve:** benchmark ETF holdings — "
-            + held_txt
-            + ". The system never places orders on these; rotating them into the "
-            "managed sleeve is a manual decision.",
-            "",
-        ]
-    lines += ["## Whale watch", "", whales_txt or "", "", whales, ""]
-    lines += ["## Trends", "", trends, ""]
-    lines += ["## Community pulse", "", social, ""]
-    lines += ["## Decision review", "", decisions, ""]
-    return "\n".join(lines)
 
 
 def _parse_ticker_lines(text: str) -> dict[str, str]:

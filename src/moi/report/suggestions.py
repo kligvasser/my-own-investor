@@ -14,6 +14,8 @@ from moi.runlog import new_run_id
 log = get_logger(__name__)
 
 WEIGHT_BAND = 0.02  # ignore drifts smaller than 2% of the book (churn hysteresis)
+URGENT_BAND = 0.005  # a change a risk rule demands is not churn
+EMPTY_BOOK = "CASH"  # placeholder snapshot row for an account with no positions
 
 
 @dataclass
@@ -27,20 +29,32 @@ class Action:
     bear_case: str | None = None
     confidence: str = "moderate"
     risk_note: str | None = None  # risk-officer verdict prose (report only, not persisted)
+    rule: str | None = None  # binding risk rule that shaped this action (moi.risk.engine)
 
 
 def diff_actions(
-    target: dict[str, float], current: dict[str, float], band: float = WEIGHT_BAND
+    target: dict[str, float],
+    current: dict[str, float],
+    band: float = WEIGHT_BAND,
+    *,
+    urgent: set[str] | None = None,
 ) -> list[Action]:
-    """Compare target weights vs current weights (universe tickers only)."""
+    """Compare target weights vs current weights (universe tickers only).
+
+    Changes smaller than ``band`` are ignored as churn. ``urgent`` names tickers whose
+    target was set by a risk rule: their trims use the much narrower ``URGENT_BAND``,
+    otherwise a ladder or position-cap trim of a point or two would never be proposed
+    and the breach would repeat every week with nothing to approve.
+    """
     actions: list[Action] = []
     for ticker, tw in target.items():
         cw = current.get(ticker, 0.0)
+        trim_band = URGENT_BAND if urgent and ticker in urgent else band
         if cw == 0.0 and tw > 0:
             actions.append(Action(ticker, "BUY", cw, tw))
         elif tw - cw > band:
             actions.append(Action(ticker, "ADD", cw, tw))
-        elif cw - tw > band:
+        elif cw - tw > trim_band:
             actions.append(Action(ticker, "TRIM", cw, tw))
     for ticker, cw in current.items():
         if ticker not in target and cw > 0:
@@ -83,7 +97,9 @@ def current_universe_weights(con: duckdb.DuckDBPyConnection) -> dict[str, float]
             [symbol],
         ).fetchone()
         price = float(row[0]) if row else float(avg_cost)
-        market_value = qty * price
+        # Prefer the broker's live value: net_liquidation is live too, and mixing it
+        # with yesterday's close misstates every weight on a big-move day.
+        market_value = info.market_values.get(symbol, qty * price)
         con.execute(
             """INSERT OR REPLACE INTO portfolio_snapshots
                (taken_at, account, ticker, quantity, avg_cost, market_value, net_liquidation)
@@ -92,7 +108,49 @@ def current_universe_weights(con: duckdb.DuckDBPyConnection) -> dict[str, float]
         )
         if symbol in universe:
             weights[symbol] = market_value / info.net_liquidation
+    if not info.positions:
+        # An all-cash account is still an account: without a row the latest stored
+        # snapshot would be an older book, and the rules would judge positions that
+        # are no longer held.
+        con.execute(
+            """INSERT OR REPLACE INTO portfolio_snapshots
+               (taken_at, account, ticker, quantity, avg_cost, market_value, net_liquidation)
+               VALUES (?, ?, ?, 0, 0, 0, ?)""",
+            [now, info.account, EMPTY_BOOK, info.net_liquidation],
+        )
     return weights
+
+
+def last_snapshot_weights(
+    con: duckdb.DuckDBPyConnection,
+) -> tuple[dict[str, float], datetime] | None:
+    """Universe weights from the most recent stored snapshot, with its timestamp.
+
+    The fallback when TWS is down: a stale book is still a book. Reporting "no
+    holdings" because the broker was unreachable would hide whatever the book is doing.
+    """
+    rows = con.execute(
+        """SELECT s.ticker, s.market_value / s.net_liquidation, s.taken_at
+           FROM portfolio_snapshots s
+           JOIN universe u ON u.ticker = s.ticker AND u.active AND NOT u.is_benchmark
+           WHERE s.taken_at = (SELECT max(taken_at) FROM portfolio_snapshots)
+             AND s.quantity > 0 AND s.net_liquidation > 0"""
+    ).fetchall()
+    if not rows:
+        return None
+    return {str(t): float(w) for t, w, _ in rows}, rows[0][2]
+
+
+def tradable_etf_weights(con: duckdb.DuckDBPyConnection) -> dict[str, float]:
+    """Weights of held tradable ETFs (core / cash / theme) from the latest snapshot."""
+    rows = con.execute(
+        """SELECT s.ticker, s.market_value / s.net_liquidation
+           FROM portfolio_snapshots s
+           JOIN universe u ON u.ticker = s.ticker AND u.active AND u.tradable_etf
+           WHERE s.taken_at = (SELECT max(taken_at) FROM portfolio_snapshots)
+             AND s.quantity > 0 AND s.net_liquidation > 0"""
+    ).fetchall()
+    return {str(t): float(w) for t, w in rows}
 
 
 def benchmark_overlap(con: duckdb.DuckDBPyConnection) -> list[tuple[str, float]]:
@@ -105,6 +163,7 @@ def benchmark_overlap(con: duckdb.DuckDBPyConnection) -> list[tuple[str, float]]
         """SELECT s.ticker, s.market_value / s.net_liquidation
            FROM portfolio_snapshots s
            JOIN universe u ON u.ticker = s.ticker AND u.is_benchmark
+                AND NOT coalesce(u.tradable_etf, FALSE)
            WHERE s.taken_at = (SELECT max(taken_at) FROM portfolio_snapshots)
            ORDER BY 2 DESC"""
     ).fetchall()

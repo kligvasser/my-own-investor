@@ -1,0 +1,216 @@
+# White Swan — what moves each category, and how news and market data shift it.
+#
+# Two layers:
+#   drivers     the forces (rates, credit, AI spending, oil, ...). Each has one clear
+#               question a cheap model answers per news story, and optionally a market
+#               sensor computed from stored data. A driver's state is up / flat / down.
+#   categories  what we can buy. Each lists the drivers it is exposed to and the sign:
+#               +1 = the category benefits when the driver goes up, -1 = it is hurt.
+#
+# This map is a set of hypotheses, not facts. `moi swan study` scores every edge
+# against what the category did next; edges that do not hold up should be removed.
+
+mode: shadow            # shadow = report and log only | binding = negative states block adds
+model: claude-haiku-5-5
+prompt_version: 1
+batch_size: 60          # stories per model call
+max_stories_per_run: 900
+
+window_days: 28         # evidence window for a driver's news state
+baseline_days: 91       # the window before it: the driver's own normal
+min_stories: 4          # distinct stories needed in the window AND in the baseline
+threshold: 0.30         # shift in net direction (window vs baseline) for a non-flat state
+persist_weeks: 2        # a negative category state must hold this long before it blocks
+block_at: -0.25         # category score at or below this = negative
+tilt_at: 0.25           # category score at or above this = positive (report-only tilt)
+
+# How much each kind of story counts. Opinion, price recaps and promotions are stored
+# but carry no weight: they describe the price, not the driver.
+kind_weights:
+  event: 1.0
+  data: 1.0
+  guidance: 1.0
+  policy: 1.0
+  deal: 1.0
+  flow: 1.0
+  opinion: 0.0
+  price_move: 0.0
+  promo: 0.0
+  other: 0.0
+
+drivers:
+  rates:
+    name: Interest rates
+    question: Does it report a change in interest rates or in what central banks are expected to do?
+    up: rates or rate expectations move higher (a hike, hawkish guidance, bond yields jump)
+    down: rates or rate expectations move lower (a cut, dovish guidance, bond yields drop)
+    sensor: {series: DGS10, days: 91}
+  inflation:
+    name: Inflation
+    question: Does it report inflation data or a clear change in inflation pressure?
+    up: inflation comes in higher or price pressure builds
+    down: inflation comes in lower or price pressure eases
+    sensor: {series: CPIAUCSL, days: 91, pct: true, lag_days: 50}
+  growth:
+    name: Economic growth
+    question: Does it report economic data or events that change the growth picture (jobs, spending, output, recession risk)?
+    up: growth, jobs or consumer spending strengthen
+    down: growth, jobs or consumer spending weaken
+    sensor: {series: UNRATE, days: 91, invert: true, lag_days: 40}
+  credit:
+    name: Credit stress
+    question: Does it report a change in credit conditions (spreads, defaults, lenders pulling back, failed or repriced debt deals, bank stress)?
+    up: credit stress rises (spreads widen, defaults, lenders pull back)
+    down: credit stress eases (spreads tighten, easy financing)
+    sensor: {series: BAMLH0A0HYM2, days: 91}
+  oil:
+    name: Oil and energy prices
+    question: Does it report a change in oil or gas supply, demand or prices (OPEC decisions, outages, inventories, sanctions on producers)?
+    up: energy prices rise or supply tightens
+    down: energy prices fall or supply loosens
+    sensor: {series: DCOILWTICO, days: 91, pct: true}
+  dollar:
+    name: US dollar
+    question: Does it report a significant move or policy shift affecting the US dollar's value?
+    up: the dollar strengthens
+    down: the dollar weakens
+    sensor: {series: DTWEXBGS, days: 91, pct: true}
+  geopolitics:
+    name: Geopolitical risk
+    question: Does it report a war, attack, sanctions, blockade or other geopolitical escalation or de-escalation with economic reach?
+    up: conflict or tension escalates
+    down: conflict or tension eases (ceasefire, deal, sanctions lifted)
+  trade_policy:
+    name: Trade barriers
+    question: Does it report new or removed tariffs, export controls, import bans or similar trade restrictions?
+    up: trade restrictions are added or tightened
+    down: trade restrictions are removed or relaxed
+  china:
+    name: China's economy
+    question: Does it report data or policy that changes the outlook for China's economy (stimulus, property, exports, demand)?
+    up: China's economy or stimulus strengthens
+    down: China's economy weakens
+  ai_capex:
+    name: AI and data-center spending
+    question: Does it report a change in what customers plan to spend on AI or data centers (capex budgets, build plans, new projects, cancellations, delays, pauses)?
+    up: spending plans are raised or new projects announced
+    down: spending plans are cut, delayed, paused or cancelled
+  hw_orders:
+    name: Hardware orders and guidance
+    question: Does it report a hardware supplier's actual orders, backlog, revenue results or forward guidance?
+    up: orders, backlog, results or guidance beat or are raised
+    down: orders, backlog, results or guidance miss or are cut
+  ai_financing:
+    name: Financing for the AI build-out
+    question: Does it report on how the AI build-out is being paid for (debt deals, equity raises, vendor financing, lenders or investors balking, funding gaps)?
+    up: financing is raised easily or on better terms
+    down: financing gets harder, costlier, is pulled, or is questioned by lenders
+  chip_supply:
+    name: Component supply and pricing
+    question: Does it report a change in component supply or pricing (shortages, lead times, capacity additions, price increases or cuts for chips, memory, optics, power gear)?
+    up: supply tightens or component prices rise
+    down: supply loosens, capacity floods in, or component prices fall
+  crowding:
+    name: Crowding and stock supply
+    question: Does it report facts about positioning in the sector (record inflows, leverage, short interest, big investors cutting stakes, insider selling, large share or convertible offerings)?
+    up: positioning gets more crowded or more stock is being sold into the market (insider selling, offerings, big holders exiting)
+    down: positioning is washed out (capitulation, insider buying, buybacks)
+    sensor: {type: crowding, proxy: SMH, stretch: 0.25, median_52w: 1.0, washout: -0.10}
+  health_policy:
+    name: Health-care policy
+    question: Does it report a change in drug pricing, reimbursement, insurance rules or regulation of health-care companies?
+    up: policy gets more restrictive or cuts what companies are paid
+    down: policy gets more favourable to health-care companies
+  power_demand:
+    name: Electricity demand
+    question: Does it report a change in electricity demand, grid investment, or regulated utility rates and returns?
+    up: power demand, grid investment or allowed returns rise
+    down: power demand, grid investment or allowed returns fall
+
+categories:
+  ai_hardware:
+    name: AI and data-center hardware
+    proxy: SMH
+    universe: true                # every stock in the stock universe
+    tickers: [SMH]
+    exposures: {ai_capex: 1, hw_orders: 1, ai_financing: 1, chip_supply: 1, crowding: -1, trade_policy: -1, rates: -1, credit: -1}
+  technology:
+    name: Technology
+    proxy: XLK
+    tickers: [XLK]
+    exposures: {ai_capex: 1, crowding: -1, rates: -1, trade_policy: -1}
+  communication:
+    name: Communication services
+    proxy: XLC
+    tickers: [XLC]
+    exposures: {growth: 1, rates: -1}
+  financials:
+    name: Financials
+    proxy: XLF
+    tickers: [XLF]
+    exposures: {credit: -1, growth: 1}
+  energy:
+    name: Energy
+    proxy: XLE
+    tickers: [XLE]
+    exposures: {oil: 1, geopolitics: 1, growth: 1}
+  health_care:
+    name: Health care
+    proxy: XLV
+    tickers: [XLV]
+    exposures: {health_policy: -1}
+  industrials:
+    name: Industrials
+    proxy: XLI
+    tickers: [XLI]
+    exposures: {growth: 1, trade_policy: -1}
+  staples:
+    name: Consumer staples
+    proxy: XLP
+    tickers: [XLP]
+    exposures: {inflation: -1, rates: -1}
+  utilities:
+    name: Utilities
+    proxy: XLU
+    tickers: [XLU]
+    exposures: {rates: -1, power_demand: 1}
+  discretionary:
+    name: Consumer discretionary
+    proxy: XLY
+    tickers: [XLY]
+    exposures: {growth: 1, rates: -1, inflation: -1, trade_policy: -1}
+  materials:
+    name: Materials
+    proxy: XLB
+    tickers: [XLB]
+    exposures: {china: 1, growth: 1, dollar: -1}
+  real_estate:
+    name: Real estate
+    proxy: XLRE
+    tickers: [XLRE]
+    exposures: {rates: -1, credit: -1}
+  intl_developed:
+    name: Developed markets ex-US
+    proxy: EFA
+    tickers: [EFA]
+    exposures: {dollar: -1, growth: 1, geopolitics: -1}
+  emerging:
+    name: Emerging markets
+    proxy: EEM
+    tickers: [EEM]
+    exposures: {dollar: -1, china: 1, trade_policy: -1, geopolitics: -1}
+  gold:
+    name: Gold
+    proxy: GLD
+    tickers: [GLD]
+    exposures: {rates: -1, dollar: -1, geopolitics: 1, inflation: 1}
+  commodities:
+    name: Broad commodities
+    proxy: DBC
+    tickers: [DBC]
+    exposures: {oil: 1, china: 1, dollar: -1, growth: 1}
+  bonds:
+    name: Treasury bonds
+    proxy: TLT
+    tickers: [TLT, IEF]
+    exposures: {rates: -1, inflation: -1, growth: -1}

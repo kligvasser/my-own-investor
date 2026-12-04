@@ -21,7 +21,7 @@ from moi.config import CONFIG_DIR
 from moi.ingest import http
 from moi.logging import get_logger
 from moi.runlog import track_run
-from moi.universe import candidate_tickers
+from moi.universe import candidate_tickers, tradable_etf_tickers
 
 log = get_logger(__name__)
 
@@ -121,7 +121,10 @@ def collect_news(con: duckdb.DuckDBPyConnection, config_path: Path | None = None
             per_ticker = cfg.get("per_ticker", {})
             if per_ticker.get("enabled"):
                 template = per_ticker["url_template"]
-                for ticker in candidate_tickers():
+                tickers = candidate_tickers()
+                if per_ticker.get("include_etfs"):
+                    tickers += tradable_etf_tickers()
+                for ticker in tickers:
                     try:
                         resp = client.get(template.format(ticker=ticker))
                         resp.raise_for_status()

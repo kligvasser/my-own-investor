@@ -24,6 +24,7 @@ Edit `.env`:
 | `MOI_QUIVER_API_KEY` | optional (paid) | congressional trades |
 | `MOI_IBKR__PORT` | if not default | 7496 TWS live · 7497 TWS paper · 4001/4002 Gateway |
 | `MOI_TELEGRAM_BOT_TOKEN` / `MOI_TELEGRAM_CHAT_ID` | optional | urgent alerts |
+| `MOI_IBKR__READONLY` | default true | while true, `moi execute` refuses every order; set to `false` once you want moi to place approved orders |
 | `MOI_ALLOW_LIVE` | opt-in, default false | lets `moi execute` trade a live (`U…`) account; per-order/daily caps still apply |
 | `MOI_TRADING_UNLOCK_KEY` | recommended for live | arming rail: live execution requires `moi unlock` (or the dashboard unlock), opening a 60-min window — generate with `openssl rand -hex 24` |
 
@@ -84,7 +85,7 @@ moi db init            # create DuckDB + apply migrations
 moi collect all        # all sources; congress/macro skip without keys
 moi status             # freshness board — aim for green
 moi weekly             # full pipeline + agent-written report (or --no-llm)
-moi dashboard          # browse it — start at Mission control
+moi dashboard          # browse it — start at Mission control (this machine only)
 ```
 
 From here on you rarely need the terminal: the dashboard's **Mission control** page
@@ -105,11 +106,40 @@ Notes:
   confirmation on a live account; with `MOI_TRADING_UNLOCK_KEY` set, you must also
   `moi unlock` (or use the dashboard sidebar) first — the window auto-relocks after
   60 minutes. `moi kill on` (or `data/KILL`) blocks everything regardless.
+- The dashboard has no login and can approve suggestions. It listens on `127.0.0.1`
+  only; `moi dashboard --host 0.0.0.0` opens it to your network, at your own risk.
 - Streamlit's first launch asks for an email on stdin; this repo's setup writes
   `~/.streamlit/credentials.toml` to skip it (done automatically if you used the
   bundled instructions).
 
-## 5. Scheduling (macOS launchd)
+## 5. The rules
+
+Four files hold the decisions; change them, not the code:
+
+| File | What it sets | See it with |
+|---|---|---|
+| `config/risk.yaml` | drawdown limit, caps, stops, the re-entry trend gate | `moi risk` |
+| `config/core.yaml` | the diversified ETF core: weight, slots, momentum and trend windows | `moi weekly` |
+| `config/swan.yaml` | White Swan drivers, categories, thresholds, `mode: shadow` or `binding` | `moi swan` |
+| `config/experiments.yaml` | the bar each rule must clear in the prediction ledger | `moi learn` |
+
+Notes:
+- Set `policy_start` in `config/risk.yaml` to the day you adopt the rules. The drawdown
+  is measured from the highest account value since then (at most 12 months back).
+- White Swan labels news with a small Claude model through your Claude login (the
+  Agent SDK). The nightly job labels only new stories. To label the stored history
+  once, run `moi swan --backfill`; `moi swan --history 26` then rebuilds the weekly
+  record, marked as backfilled.
+- `moi swan --study` checks every driver-to-category edge against what happened next.
+  `moi backtest policy` replays the risk rules and the core on ETF history.
+- Deposits and withdrawals are not performance. List them in
+  `config/flows.local.yaml` (git-ignored), one per line, for example
+  `- {date: 2027-01-15, amount: -15000}`. Without it a withdrawal looks like a loss and
+  can engage the drawdown ladder.
+- Alerts always go to `data/alerts.log` and, on macOS, a desktop banner. Telegram is
+  used as well when its two variables are set.
+
+## 6. Scheduling (macOS launchd)
 
 Nightly data refresh — `~/Library/LaunchAgents/com.moi.collect.plist`:
 
@@ -139,18 +169,20 @@ Weekly report — same pattern as `com.moi.weekly.plist` with
 </dict>
 ```
 
-Daily urgent watcher (`moi watch`, 17:30 on weekdays) is optional but cheap.
+The nightly job also labels new stories, logs White Swan states, scores due predictions
+and runs the urgent checks (`moi watch`), so no separate watcher job is needed.
 Load each with `launchctl load ~/Library/LaunchAgents/<name>.plist`.
 
-## 6. Development
+## 7. Development
 
 ```bash
 ruff check . && ruff format --check .   # lint / format
 mypy                                     # strict type-check
-pytest                                   # 58 tests, no network needed
-moi backtest run                         # gated walk-forward backtest
+pytest                                   # no network or broker needed
+moi backtest run                         # gated walk-forward backtest of the ranking
+moi backtest policy                      # replay of the account rules
 ```
 
-Conventions: every phase's acceptance gate is in
+Conventions: the design is in [ARCHITECTURE.md](ARCHITECTURE.md), the build log in
 [IMPLEMENTATION.md](IMPLEMENTATION.md); collectors are idempotent upserts; anything
 touching money lives behind the executor's safety rails and its tests.

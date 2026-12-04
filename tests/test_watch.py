@@ -84,3 +84,72 @@ def test_stuck_order_and_stale_approval_alerts(db) -> None:
     )
     kinds = {a.kind for a in execution_alerts(db)}
     assert kinds == {"stuck_order", "stale_approval"}
+
+
+def test_one_broken_check_does_not_silence_the_others(db, monkeypatch) -> None:
+    """A config typo in one trigger must not cost a stop or drawdown alert."""
+    from moi.orchestrator import watch
+    from moi.report import notify
+
+    sent: list[str] = []
+    monkeypatch.setattr(notify, "send", lambda text: sent.append(text) or True)
+
+    def broken(con) -> list[watch.Alert]:
+        raise ValueError("swan.yaml: unknown key")
+
+    def firing(con) -> list[watch.Alert]:
+        return [watch.Alert("risk", "STOP: 1 position(s) past the trailing stop", key="STOP:AAA")]
+
+    monkeypatch.setattr(watch, "TRIGGERS", (("white swan", broken), ("risk rules", firing)))
+    alerts = watch.run_watch(db)
+    assert {a.kind for a in alerts} == {"risk", "watch_error"}
+    assert "STOP" in sent[0] and "white swan check failed" in sent[0]
+
+
+def test_white_swan_turn_is_reported_once_across_a_week_of_nightly_runs(db, monkeypatch) -> None:
+    from moi.orchestrator import watch
+    from moi.swan.config import Category, Driver, SwanConfig
+
+    cfg = SwanConfig(
+        persist_weeks=2,
+        drivers={"orders": Driver(name="Orders", question="q", up="u", down="d")},
+        categories={"hw": Category(name="Hardware", proxy="SMH", exposures={"orders": 1})},
+    )
+    monkeypatch.setattr("moi.swan.config.get_swan_config", lambda: cfg)
+    start = date(2026, 11, 1)
+    fired = 0
+    # Replay three weeks of nights in order; the category turns negative on day 7.
+    for day in range(21):
+        state = -1 if day >= 7 else 0
+        db.execute(
+            "INSERT INTO swan_states (as_of, scope, key, state, score, detail, computed_at, "
+            "backfilled) VALUES (?, 'category', 'hw', ?, ?, 'orders down', now(), FALSE)",
+            [start + timedelta(days=day), state, -0.5 if state else 0.0],
+        )
+        fired += len(watch._fresh(db, watch.swan_alerts(db)))
+    assert fired == 1
+    (alert,) = watch.swan_alerts(db)  # the condition still holds on the last night
+    assert alert.key == "hw" and alert.resend_after >= timedelta(days=14)
+
+
+def test_standing_breaches_are_keyed_by_what_they_are_about() -> None:
+    from datetime import datetime
+
+    from moi.orchestrator.watch import _breach_key
+    from moi.risk.engine import PositionRisk, RiskReport
+
+    report = RiskReport(
+        as_of=datetime(2026, 12, 4),
+        positions=[
+            PositionRisk("AAA", 0.04, True, None, 100, 70, stop_hit=True),
+            PositionRisk("BBB", 0.04, True, None, 100, 95),
+        ],
+    )
+    # Two clusters over their cap in one run are two alerts, not one.
+    a = _breach_key("CONCENTRATION: ai_tech is 44% of the account look-through (cap 30%)", report)
+    b = _breach_key("CONCENTRATION: energy is 35% of the account look-through (cap 30%)", report)
+    assert a != b
+    # The same stop tomorrow, a point lower, is the same alert; a second stop is a new one.
+    today = _breach_key("STOP: 1 position(s) are past the 20% trailing stop: AAA (-30%)", report)
+    tomorrow = _breach_key("STOP: 1 position(s) are past the 20% trailing stop: AAA (-31%)", report)
+    assert today == tomorrow == "STOP:AAA"

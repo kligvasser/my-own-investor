@@ -1,4 +1,8 @@
-# my-own-investor — Project Plan
+# my-own-investor — Original project plan
+
+> **Kept for history.** This is the design the project started from (July 2026). The
+> system has since been rebuilt around account-level rules, a diversified core, White
+> Swan and a learning loop: see [ARCHITECTURE.md](ARCHITECTURE.md) for how it works now.
 
 **An AI-assisted, human-approved portfolio copilot for Interactive Brokers**, focused on
 mid-horizon (months–years) growth investments in small/mid-cap **hardware for computing,

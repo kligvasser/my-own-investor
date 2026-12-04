@@ -1,0 +1,46 @@
+# Risk policy — the rules every proposal must pass before it reaches the approval queue.
+# Adopted 2026-12-04 after the August 2026 drawdown.
+# Parameters were chosen once from a 2016-2026 daily simulation and are NOT to be tuned
+# casually: any change goes through the experiment log, not an edit here.
+
+# Drawdown is measured from the highest account value since this date (and within the
+# rolling window below). Resetting it is a deliberate, journaled decision.
+policy_start: 2026-12-04
+
+account:
+  max_drawdown: 0.15        # hard limit, from the rolling high
+  ladder_start: 0.075       # full risk until here; exposure is cut linearly beyond it
+  min_exposure: 0.25        # never below this share invested (avoids being locked in cash)
+  hwm_window_days: 365      # the "high" is the highest value of the past 12 months
+  blind_after_days: 3       # an account snapshot older than this = system is blind
+
+sleeves:
+  satellite_cap: 0.30       # stock-picking sleeve, share of the account
+  cluster_cap: 0.30         # look-through cap per correlated cluster (stocks AND ETFs)
+  max_position: 0.05        # single stock, share of the account
+
+entry:                      # "when to jump in"
+  tranches: 3               # a sleeve is entered in thirds, one per week
+  fast_ma: 50               # first third: proxy >= band above this average (and it is rising)
+  slow_ma: 200              # remaining thirds: proxy >= band above this average
+  band: 0.02
+  confirm_days: 5           # consecutive closes required before a state flips
+  rising_lookback: 10       # "rising" = fast average above its value this many days ago
+
+exit:
+  trailing_stop: 0.20       # from the highest close since entry
+  stop_lockout_days: 28     # no re-buy of a stopped name for this long
+
+# Correlated clusters, measured look-through. `weights` is the share of each ETF that
+# counts toward the cluster (rough, editable). `universe: true` adds every stock in the
+# managed universe at full weight.
+clusters:
+  ai_tech:
+    proxy: SMH              # trend gate for new entries into this cluster
+    universe: true
+    weights:
+      SMH: 1.0
+      SOXX: 1.0
+      XLK: 1.0
+      MAGS: 1.0
+      QQQ: 0.6

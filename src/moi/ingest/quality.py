@@ -38,6 +38,14 @@ CHECKS: list[FreshnessCheck] = [
     FreshnessCheck("macro_series", "date", max_age_days=45, optional=True),
     # Weekly cadence + slack: only flag when the whole sweep stopped happening.
     FreshnessCheck("social_signals", "collected_at", max_age_days=10, optional=True),
+    # White Swan (nightly): story labelling and the forward-looking state log. A stall
+    # here is silent otherwise: the report would keep showing week-old driver states.
+    FreshnessCheck(
+        "news_stories", "extracted_at", max_age_days=5, optional=True, where="kind IS NOT NULL"
+    ),
+    FreshnessCheck(
+        "swan_states", "computed_at", max_age_days=4, optional=True, where="NOT backfilled"
+    ),
 ]
 
 

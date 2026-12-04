@@ -1,1 +1,1 @@
-"""Ranking, regime, portfolio construction, conformal confidence (Phase 2)."""
+"""The stock sleeve: ranking, regime, portfolio construction."""

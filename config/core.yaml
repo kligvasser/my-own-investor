@@ -1,0 +1,12 @@
+# Diversified core — monthly rotation across the tradable ETFs listed under `core_etfs`
+# in config/universe.yaml. Rules were fixed once from the 2016-2026 policy simulation;
+# changes go through the experiment log, not an edit here.
+
+weight: 0.70              # share of the account the core may use (the rest is the stock sleeve)
+top_n: 5                  # slots; each slot is weight / top_n of the account
+lookbacks_months: [3, 6, 12]   # momentum = average return over these horizons
+trend_months: 10          # a pick must also sit above its 10-month average, else the slot is cash
+step: 0.05                # staged entry: an ETF's weight may rise at most this much per week
+park_cash: true           # hold idle cash in the cash ETF (role: cash) rather than uninvested
+cash_step: 0.15           # the cash ETF may rise at most this much per week (order-size cap)
+cash_buffer: 0.03         # always leave this share as plain cash for fees and rounding

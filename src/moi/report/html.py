@@ -7,6 +7,7 @@ Telegram/AirDrop, and inside the dashboard download button.
 from __future__ import annotations
 
 import re
+from html import escape
 
 import markdown as md
 
@@ -80,9 +81,30 @@ _PAGE = """<!doctype html>
 """
 
 
+_OWN_TAGS = ("details", "summary")  # the only raw HTML the report itself writes
+_IMG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_UNSAFE_HREF = re.compile(r'href="(?!https?://|mailto:|#)[^"]*"', re.IGNORECASE)
+
+
+def _neutralize(md_text: str) -> str:
+    """Escape raw HTML in the report text.
+
+    Headlines, social posts and model prose all land in the report, and markdown passes
+    raw HTML through. None of it may run as markup in the reader's browser.
+    """
+    text = md_text.replace("<", "&lt;")
+    for tag in _OWN_TAGS:
+        text = text.replace(f"&lt;{tag}>", f"<{tag}>").replace(f"&lt;/{tag}>", f"</{tag}>")
+    return text
+
+
 def render_html(md_text: str, *, title: str = "Weekly report") -> str:
     """Markdown report → standalone responsive HTML document."""
-    body = md.markdown(md_text, extensions=["tables", "sane_lists"])
+    body = md.markdown(_neutralize(md_text), extensions=["tables", "sane_lists"])
+    # Markdown images would fetch a remote URL when the file is opened, and a link may
+    # carry a script URL: the report has no images and only web links.
+    body = _IMG.sub("", body)
+    body = _UNSAFE_HREF.sub('href="#"', body)
     body = body.replace("<table>", '<div class="tablewrap"><table>')
     body = body.replace("</table>", "</table></div>")
     # Badge the action/confidence words in table cells (exact-cell matches only).
@@ -96,4 +118,4 @@ def render_html(md_text: str, *, title: str = "Weekly report") -> str:
         ),
         body,
     )
-    return _PAGE.format(title=title, style=_STYLE, body=body)
+    return _PAGE.format(title=escape(title), style=_STYLE, body=body)

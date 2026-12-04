@@ -1,19 +1,27 @@
 """Order executor — the ONLY code path that can place a trade.
 
 Hard rails, enforced in code and tested in tests/test_executor.py:
-    1. Only suggestions with status = 'APPROVED' are considered (queue.approved_unexecuted),
-       and approvals expire after MAX_APPROVAL_AGE_DAYS.
-    2. Ticker must be an active, non-benchmark universe member (whitelist).
+    1. Only suggestions with status = 'APPROVED' are considered (queue.approved_unexecuted).
+       Approvals expire after MAX_APPROVAL_AGE_DAYS, and at once when a later weekly run
+       re-evaluates the rules. One order per ticker per batch; none while an earlier
+       order for that ticker may still be working.
+    2. Ticker must be an active universe stock or an explicitly tradable ETF (whitelist).
     3. No shorting: sells are capped at the currently held quantity.
+       No margin: buys are capped at the cash actually in the account — sells in the
+       same batch do not count until they have filled.
     4. Per-order and per-day dollar caps from settings (day = journaled non-error orders,
        including 'unknown' outcomes, plus the current batch).
     5. Kill switch blocks everything — a DB flag OR the data/KILL file sentinel
        (the file works even while another process holds the DB write lock).
-    6. Only paper accounts (DU...) unless settings.allow_live is explicitly true —
-       and live batches additionally require interactive confirmation (moi execute).
+    6. Only paper sessions (every managed account DU...) unless settings.allow_live is
+       explicitly true — and live batches additionally require interactive confirmation
+       (moi execute). The order account must be one the broker session manages, and
+       every order names it.
+    7. ``ibkr.readonly`` (the default) refuses all order placement.
 
 Sizing is computed from LIVE broker state at execution time (held quantity times latest
-close over sleeve NLV), never from the weights stored on the suggestion — a stale or
+close over ACCOUNT net liquidation — weights everywhere are shares of the whole account,
+the basis the risk policy caps), never from the weights stored on the suggestion — a stale or
 fresh-build suggestion can therefore never double-buy an existing position.
 
 Every order is journaled to ``orders`` before submission. A failure AFTER placement
@@ -144,7 +152,7 @@ def plan_order(
 ) -> PlannedOrder:
     """Validate a single approved suggestion against every rail and size the order.
 
-    ``net_liquidation`` is the SLEEVE net-liq (account NLV minus benchmark-ETF value);
+    ``net_liquidation`` is the whole account's net liquidation value;
     the current weight is derived live from ``held_quantity`` — stored suggestion
     weights are display-only and never size an order.
     """
@@ -168,7 +176,8 @@ def plan_order(
         )
 
     whitelisted = con.execute(
-        "SELECT 1 FROM universe WHERE ticker = ? AND active AND NOT is_benchmark",
+        "SELECT 1 FROM universe WHERE ticker = ? AND active "
+        "AND (NOT is_benchmark OR coalesce(tradable_etf, FALSE))",
         [ticker],
     ).fetchone()
     if not whitelisted:
@@ -189,7 +198,7 @@ def plan_order(
         )
 
     if net_liquidation <= 0:
-        raise SafetyError("sleeve net liquidation is not positive — refusing to size orders")
+        raise SafetyError("net liquidation is not positive — refusing to size orders")
 
     if action in ("BUY", "ADD"):
         side = "BUY"
@@ -242,6 +251,23 @@ def plan_order(
         limit_price=round(limit, 2),
         est_value=est_value,
     )
+
+
+def check_cash(plan: PlannedOrder, *, cash: float, already_buying: float) -> None:
+    """No-margin rail: a buy must be covered by cash already in the account.
+
+    Proceeds from sells in the same batch are deliberately NOT counted — they are not
+    cash until they fill. Run ``moi execute`` again once the sells have settled.
+    """
+    if plan.side != "BUY":
+        return
+    needed = already_buying + plan.est_value * (1 + SLIPPAGE_GUARD)
+    if needed > cash:
+        raise SafetyError(
+            f"{plan.ticker}: buy ${plan.est_value:,.0f} needs ${needed:,.0f} with the batch "
+            f"so far, but the account holds ${max(cash, 0):,.0f} cash — sells must fill first "
+            "(no margin)"
+        )
 
 
 def journaled_today(con: duckdb.DuckDBPyConnection) -> float:
@@ -352,6 +378,51 @@ def sync_fills(con: duckdb.DuckDBPyConnection) -> list[str]:
 # --------------------------------------------------------------------------- #
 # Execution (broker side)
 # --------------------------------------------------------------------------- #
+def _pick_account(configured: str | None, accounts: list[str]) -> str:
+    """The account orders go to: it must be one this broker session actually manages."""
+    if not accounts:
+        raise SafetyError("the broker session reports no managed accounts")
+    if configured:
+        if configured not in accounts:
+            raise SafetyError(
+                f"configured account {configured!r} is not managed by this broker session "
+                "— check MOI_IBKR__ACCOUNT against the account TWS is logged in to"
+            )
+        return configured
+    if len(accounts) > 1:
+        raise SafetyError(
+            f"this login manages {len(accounts)} accounts — set MOI_IBKR__ACCOUNT to choose one"
+        )
+    return accounts[0]
+
+
+def _working_tickers(con: duckdb.DuckDBPyConnection) -> set[str]:
+    """Tickers with an order that may still be live at the broker."""
+    return {
+        str(t)
+        for (t,) in con.execute(
+            "SELECT DISTINCT ticker FROM orders WHERE status IN ('submitted', 'unknown')"
+        ).fetchall()
+    }
+
+
+def _outdated_suggestions(con: duckdb.DuckDBPyConnection) -> set[str]:
+    """Approved suggestions from before the latest weekly run.
+
+    The risk rules bind when a suggestion is created. A later run re-evaluates them
+    (a stop may have hit, the drawdown ladder may have engaged), so an approval given
+    against an earlier run no longer says what the rules allow.
+    """
+    return {
+        str(i)
+        for (i,) in con.execute(
+            """SELECT id FROM suggestions
+               WHERE status = 'APPROVED'
+                 AND created_at < (SELECT max(created_at) FROM suggestions) - INTERVAL 1 HOUR"""
+        ).fetchall()
+    }
+
+
 def execute_approved(
     con: duckdb.DuckDBPyConnection,
     confirm: Callable[[str, list[PlannedOrder]], bool] | None = None,
@@ -373,16 +444,23 @@ def execute_approved(
         return ["nothing approved to execute"]
     if kill_switch_on(con):
         raise SafetyError("kill switch is ON — all trading blocked")
+    if settings.ibkr.readonly:
+        raise SafetyError(
+            "ibkr.readonly is true — set MOI_IBKR__READONLY=false to let moi place orders"
+        )
 
     results: list[str] = []
     with ib_connection() as ib:
-        accounts = ib.managedAccounts()
-        account = settings.ibkr.account or (accounts[0] if accounts else "")
-        if not account.startswith("DU") and not settings.allow_live:
+        accounts = list(ib.managedAccounts())
+        account = _pick_account(settings.ibkr.account, accounts)
+        # Paper is a property of the broker session, never of a label in the config: a
+        # leftover DU... account name must not wave a live login past the live rails.
+        paper = all(a.startswith("DU") for a in accounts)
+        if not paper and not settings.allow_live:
             raise SafetyError(
                 f"account {account!r} is not a paper account (DU...) and allow_live is false"
             )
-        if not account.startswith("DU") and settings.trading_unlock_key:
+        if not paper and settings.trading_unlock_key:
             until = trading_unlocked_until()
             if until is None:
                 raise SafetyError(
@@ -390,31 +468,63 @@ def execute_approved(
                     f"to open a {settings.trading_unlock_minutes}-minute execution window"
                 )
             log.info("trading_window_open", until=until.isoformat(timespec="seconds"))
-        summary = {r.tag: r.value for r in ib.accountSummary()}
+        # Everything is read for the one account the orders go to; options and other
+        # non-stock positions on the same symbol must not be mistaken for shares.
+        summary = {r.tag: r.value for r in ib.accountSummary(account)}
         net_liq = float(summary.get("NetLiquidation", 0) or 0)
-        held = {p.contract.symbol: float(p.position) for p in ib.positions()}
-        sleeve_nlv = net_liq - _benchmark_value(con, held)
+        held: dict[str, float] = {}
+        for p in ib.positions(account):
+            if getattr(p.contract, "secType", "STK") == "STK":
+                held[p.contract.symbol] = held.get(p.contract.symbol, 0.0) + float(p.position)
+        cash = float(summary.get("TotalCashValue", 0) or 0)
 
-        # Phase 1: plan the whole batch (nothing journaled or sent yet).
+        # One order per ticker: sizing reads the holdings once, so a second approved
+        # suggestion for the same name (last week's, or a rerun) would buy the full
+        # delta again. The newest approval wins; an order still working blocks both.
+        newest = {ticker: suggestion_id for suggestion_id, ticker, *_ in work}
+        working = _working_tickers(con)
+        outdated = _outdated_suggestions(con)
+
+        # Phase 1: plan the whole batch (nothing journaled or sent yet). Sells first,
+        # so a reader of the confirmation sees what is being raised before what is spent.
+        work = sorted(work, key=lambda row: 0 if row[2] in ("SELL", "TRIM") else 1)
         plans: list[PlannedOrder] = []
         batch_total = journaled_today(con)
+        buy_total = 0.0
         for suggestion_id, ticker, action, _cw, tw in work:
             try:
+                if ticker in working:
+                    raise SafetyError(
+                        "an earlier order for this ticker is still working — "
+                        "run `moi orders --sync` first"
+                    )
+                if suggestion_id in outdated:
+                    raise SafetyError(
+                        "the weekly report ran again after this suggestion was made, so the "
+                        "rules have been re-evaluated — approve from the current queue instead"
+                    )
+                if newest[ticker] != suggestion_id:
+                    raise SafetyError(
+                        "a newer approved suggestion exists for this ticker — reject this one"
+                    )
                 plan = plan_order(
                     con,
                     suggestion_id=suggestion_id,
                     ticker=ticker,
                     action=action,
                     target_weight=tw or 0.0,
-                    net_liquidation=sleeve_nlv,
+                    net_liquidation=net_liq,
                     held_quantity=held.get(ticker, 0.0),
                 )
+                check_cash(plan, cash=cash, already_buying=buy_total)
                 if batch_total + plan.est_value > settings.max_daily_usd:
                     raise SafetyError(
                         f"batch total ${batch_total + plan.est_value:,.0f} would exceed "
                         f"max_daily_usd ${settings.max_daily_usd:,.0f}"
                     )
                 batch_total += plan.est_value
+                if plan.side == "BUY":
+                    buy_total += plan.est_value
                 plans.append(plan)
             except SafetyError as exc:
                 log.warning("order_refused", ticker=ticker, reason=str(exc))
@@ -435,7 +545,9 @@ def execute_approved(
             placed = False
             try:
                 contract = Stock(plan.ticker, "SMART", "USD")
-                order = LimitOrder(plan.side, plan.quantity, plan.limit_price, tif="GTC")
+                order = LimitOrder(
+                    plan.side, plan.quantity, plan.limit_price, tif="GTC", account=account
+                )
                 # Conservative: once placeOrder is invoked the order may have reached
                 # the broker even if the call itself raises mid-transmit.
                 placed = True
@@ -473,20 +585,3 @@ def execute_approved(
                 tag = "UNKNOWN (order may be live — run `moi orders --sync`)" if placed else "ERROR"
                 results.append(f"{tag} {plan.ticker}: {exc}")
     return results
-
-
-def _benchmark_value(con: duckdb.DuckDBPyConnection, held: dict[str, float]) -> float:
-    """Market value of held benchmark ETFs (latest stored close, live quantity)."""
-    benchmarks = {
-        t for (t,) in con.execute("SELECT ticker FROM universe WHERE is_benchmark").fetchall()
-    }
-    total = 0.0
-    for symbol, qty in held.items():
-        if symbol in benchmarks and qty > 0:
-            row = con.execute(
-                "SELECT close FROM prices_daily WHERE ticker = ? ORDER BY date DESC LIMIT 1",
-                [symbol],
-            ).fetchone()
-            if row and row[0]:
-                total += qty * float(row[0])
-    return total

@@ -9,8 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 import moi.ingest.ibkr as ibkr_mod
+from moi.config import get_settings
 from moi.execute.executor import (
     SafetyError,
+    check_cash,
     execute_approved,
     journaled_today,
     kill_switch_on,
@@ -123,6 +125,25 @@ def test_refuses_benchmark_ticker(db) -> None:
         _plan(db, sid, ticker="SPY")
 
 
+def test_allows_tradable_etf(db) -> None:
+    """Core/theme ETFs are benchmarks for the stock logic but tradable by the executor."""
+    sid = _seed(db, ticker="XLE", benchmark=True)
+    db.execute("UPDATE universe SET tradable_etf = TRUE, etf_role = 'core' WHERE ticker = 'XLE'")
+    plan = _plan(db, sid, ticker="XLE")
+    assert plan.side == "BUY" and plan.quantity == 50
+
+
+def test_buy_needs_cash_already_in_the_account(db) -> None:
+    """No margin: sells in the same batch are not cash until they fill."""
+    sid = _seed(db)
+    plan = _plan(db, sid)  # $5,000 buy
+    with pytest.raises(SafetyError, match="no margin"):
+        check_cash(plan, cash=1_000.0, already_buying=0.0)
+    with pytest.raises(SafetyError, match="no margin"):
+        check_cash(plan, cash=8_000.0, already_buying=4_000.0)
+    check_cash(plan, cash=6_000.0, already_buying=0.0)  # covered, incl. slippage guard
+
+
 def test_refuses_oversized_order(db) -> None:
     sid = _seed(db)
     with pytest.raises(SafetyError, match="max_order_usd"):
@@ -225,14 +246,18 @@ class _FakeIB:
     def __init__(self, *, explode_after_place: bool = False) -> None:
         self.explode_after_place = explode_after_place
         self.placed: list = []
+        self.accounts_used: list = []
 
     def managedAccounts(self):
         return ["DU111111"]
 
-    def accountSummary(self):
-        return [SimpleNamespace(tag="NetLiquidation", value=str(NET_LIQ))]
+    def accountSummary(self, account=""):
+        return [
+            SimpleNamespace(tag="NetLiquidation", value=str(NET_LIQ)),
+            SimpleNamespace(tag="TotalCashValue", value=str(NET_LIQ)),
+        ]
 
-    def positions(self):
+    def positions(self, account=""):
         return []
 
     def sleep(self, _s):
@@ -240,6 +265,7 @@ class _FakeIB:
 
     def placeOrder(self, contract, order):
         self.placed.append((contract.symbol, order.action, order.totalQuantity))
+        self.accounts_used.append(order.account)
         if self.explode_after_place:
             raise RuntimeError("socket dropped after transmit")
         return SimpleNamespace(
@@ -257,6 +283,8 @@ def fake_ib(monkeypatch):
         yield holder["ib"]
 
     monkeypatch.setattr(ibkr_mod, "ib_connection", fake_connection)
+    monkeypatch.setattr(get_settings().ibkr, "readonly", False)
+    monkeypatch.setattr(get_settings().ibkr, "account", None)
     return holder
 
 
@@ -297,6 +325,89 @@ def test_execute_approved_post_placement_failure_is_unknown(db, fake_ib) -> None
     assert journaled_today(db) > 0  # still consumes daily budget
     # The suggestion stays APPROVED but is blocked from the work list.
     assert execute_approved(db) == ["nothing approved to execute"]
+
+
+def test_readonly_setting_blocks_execution(db, fake_ib, monkeypatch) -> None:
+    monkeypatch.setattr(get_settings().ibkr, "readonly", True)
+    sid = _seed(db, status="PENDING")
+    assert decide(db, sid, "APPROVED")
+    with pytest.raises(SafetyError, match="readonly"):
+        execute_approved(db)
+    assert fake_ib["ib"].placed == []
+
+
+def test_paper_label_does_not_wave_a_live_session_through(db, fake_ib, monkeypatch) -> None:
+    """A leftover DU... account name in the config while TWS is logged in live."""
+    monkeypatch.setattr(get_settings(), "allow_live", False)
+    monkeypatch.setattr(get_settings().ibkr, "account", "DU111111")
+    fake_ib["ib"].managedAccounts = lambda: ["U9999999"]
+    sid = _seed(db, status="PENDING")
+    assert decide(db, sid, "APPROVED")
+    with pytest.raises(SafetyError, match="not managed by this broker session"):
+        execute_approved(db)
+    # And with no account configured, the live session itself is refused.
+    monkeypatch.setattr(get_settings().ibkr, "account", None)
+    with pytest.raises(SafetyError, match="not a paper account"):
+        execute_approved(db)
+    assert fake_ib["ib"].placed == []
+
+
+def test_several_accounts_need_an_explicit_choice(db, fake_ib) -> None:
+    fake_ib["ib"].managedAccounts = lambda: ["DU111111", "DU222222"]
+    sid = _seed(db, status="PENDING")
+    assert decide(db, sid, "APPROVED")
+    with pytest.raises(SafetyError, match="manages 2 accounts"):
+        execute_approved(db)
+
+
+def test_orders_name_the_account_and_ignore_option_positions(db, fake_ib) -> None:
+    fake_ib["ib"].positions = lambda account="": [
+        SimpleNamespace(contract=SimpleNamespace(symbol="ALAB", secType="OPT"), position=40.0)
+    ]
+    sid = _seed(db, status="PENDING")
+    assert decide(db, sid, "APPROVED")
+    results = execute_approved(db)
+    # 40 option contracts are not 40 shares: the full 5% is still bought.
+    assert any(r.startswith("SUBMITTED BUY 50 ALAB") for r in results)
+    assert fake_ib["ib"].accounts_used == ["DU111111"]
+
+
+def test_two_approvals_for_one_ticker_send_one_order(db, fake_ib) -> None:
+    """Last week's approval plus this week's must not each buy the full delta."""
+    old = _seed(db, status="PENDING")
+    db.execute(
+        """INSERT INTO suggestions (id, created_at, week_end, ticker, action,
+           current_weight, target_weight, status)
+           VALUES ('sug-new', ?, '2026-07-17', 'ALAB', 'BUY', 0.0, 0.05, 'PENDING')""",
+        [datetime.now() + timedelta(seconds=1)],
+    )
+    assert decide(db, old, "APPROVED") and decide(db, "sug-new", "APPROVED")
+    results = execute_approved(db)
+    assert len(fake_ib["ib"].placed) == 1
+    assert any(r.startswith("REFUSED ALAB") and "newer approved" in r for r in results)
+    # The surviving order is still working: a rerun must not send the older one either.
+    results = execute_approved(db)
+    assert len(fake_ib["ib"].placed) == 1
+    assert any("still working" in r for r in results)
+
+
+def test_approval_from_before_the_latest_weekly_run_is_refused(db, fake_ib) -> None:
+    """A rerun re-evaluates the rules: yesterday's approval no longer speaks for them."""
+    sid = _seed(db, status="PENDING")
+    assert decide(db, sid, "APPROVED")
+    db.execute(
+        "UPDATE suggestions SET created_at = ? WHERE id = ?",
+        [datetime.now() - timedelta(days=2), sid],
+    )
+    db.execute(
+        """INSERT INTO suggestions (id, created_at, week_end, ticker, action,
+           current_weight, target_weight, status)
+           VALUES ('sug-rerun', ?, '2026-07-17', 'XLE', 'BUY', 0.0, 0.05, 'PENDING')""",
+        [datetime.now()],
+    )
+    results = execute_approved(db)
+    assert fake_ib["ib"].placed == []
+    assert any("ran again" in r for r in results)
 
 
 # --------------------------------------------------------------------------- #

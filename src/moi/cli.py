@@ -376,6 +376,75 @@ def backtest_run(
         raise typer.Exit(code=2)
 
 
+@backtest_app.command("policy")
+def backtest_policy(
+    years: int = typer.Option(
+        11, help="Years of ETF history to fetch for the run (0 = use stored prices only)."
+    ),
+) -> None:
+    """Replay the account rules (core rotation, theme gate, caps, drawdown ladder) on ETFs."""
+    from datetime import date as _date
+    from datetime import timedelta
+
+    import pandas as pd
+
+    from moi.backtest.policy import MARKET, metrics, render_report, run_report
+    from moi.config import ROOT
+    from moi.runlog import new_run_id
+    from moi.universe import load_universe
+
+    etfs = [i for i in load_universe() if i.tradable_etf]
+    core = [i.ticker for i in etfs if i.etf_role == "core"]
+    cash = next((i.ticker for i in etfs if i.etf_role == "cash"), None)
+    theme = next((i.ticker for i in etfs if i.etf_role == "theme"), None)
+    if not core or not cash or not theme:
+        typer.secho("universe.yaml needs core, cash and theme ETFs.", fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+    tickers = sorted({*core, cash, theme, MARKET})
+    if years > 0:
+        # Fetched for this run only; nothing is stored. A year of warm-up comes first.
+        from moi.ingest.prices import fetch_yfinance
+
+        today = _date.today()
+        rows, failed = fetch_yfinance(tickers, today - timedelta(days=365 * (years + 1)), today)
+        if failed:
+            typer.secho(f"No history for: {', '.join(failed)}", fg=typer.colors.YELLOW)
+        frame = pd.DataFrame(
+            [(r.date, r.ticker, r.adj_close or r.close) for r in rows],
+            columns=["date", "ticker", "px"],
+        )
+    else:
+        from moi.db import connect
+
+        marks = ", ".join("?" for _ in tickers)
+        frame = (
+            connect()
+            .execute(
+                f"SELECT date, ticker, coalesce(adj_close, close) AS px FROM prices_daily "
+                f"WHERE ticker IN ({marks})",
+                tickers,
+            )
+            .df()
+        )
+    frame["date"] = pd.to_datetime(frame["date"])
+    prices = frame.pivot_table(index="date", columns="ticker", values="px").sort_index()
+    prices = prices[prices[MARKET].notna()] if MARKET in prices.columns else prices
+    start = prices.index[0] + pd.Timedelta(days=365)
+    report = run_report(prices, core=core, cash=cash, theme=theme, start=start.date())
+
+    out_dir = ROOT / "docs" / "backtests" / _date.today().isoformat()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"policy-{new_run_id()}.md"
+    out_path.write_text(render_report(report))
+    for run in report.runs:
+        m = metrics(run.nav)
+        typer.echo(
+            f"{run.label:22} {m['cagr']:+.1%}/yr  worst drawdown {m['max_drawdown']:+.1%}  "
+            f"worst 12-month {m['worst_12m_drawdown']:+.1%}"
+        )
+    typer.secho(f"Report: {out_path}", fg=typer.colors.GREEN)
+
+
 # --------------------------------------------------------------------------- #
 # approval / execution
 # --------------------------------------------------------------------------- #
@@ -504,13 +573,29 @@ def execute(
 
 
 @app.command("dashboard")
-def dashboard() -> None:
-    """Launch the Streamlit dashboard."""
+def dashboard(
+    host: str = typer.Option(
+        "127.0.0.1",
+        "--host",
+        help="Address to serve on. The default is this machine only: the dashboard has "
+        "no login and can approve suggestions.",
+    ),
+) -> None:
+    """Launch the Streamlit dashboard (this machine only, unless --host says otherwise)."""
     import subprocess
 
     from moi.config import ROOT
 
-    subprocess.run(["streamlit", "run", str(ROOT / "dashboard" / "app.py")], check=False)
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        typer.secho(
+            f"Serving on {host}: anyone who can reach this address can read the account "
+            "and approve suggestions.",
+            fg=typer.colors.YELLOW,
+        )
+    subprocess.run(
+        ["streamlit", "run", str(ROOT / "dashboard" / "app.py"), "--server.address", host],
+        check=False,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -602,6 +687,94 @@ def watch() -> None:
             typer.secho(f"  [{a.kind}] {a.message}", fg=typer.colors.YELLOW)
         raise typer.Exit(code=1)
     typer.secho("No urgent alerts.", fg=typer.colors.GREEN)
+
+
+@app.command("risk")
+def risk_cmd(
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Take a fresh broker snapshot first (needs TWS)."
+    ),
+) -> None:
+    """Risk status: drawdown, look-through concentration, stops, and the jump-in gate."""
+    from moi.db import connect
+    from moi.risk.engine import assess, render
+
+    con = connect()
+    if refresh:
+        from moi.ingest.moves import sync_broker_moves
+
+        sync_broker_moves(con)
+    report = assess(con)
+    when = f"{report.snapshot_at:%Y-%m-%d %H:%M}" if report.snapshot_at else "never"
+    typer.secho(f"Risk status (account snapshot: {when})", bold=True)
+    typer.echo(render(report))
+    if report.positions:
+        typer.echo("\nPositions (weight, from high since entry):")
+        for p in report.positions:
+            drop = f"{p.from_high:+.0%}" if p.from_high is not None else "n/a"
+            flags = " ".join(f for f, on in (("STOP", p.stop_hit), ("OVERSIZE", p.over_cap)) if on)
+            kind = "stock" if p.in_universe else "other"
+            color = typer.colors.RED if flags else None
+            typer.secho(f"  {p.ticker:6} {p.weight:6.1%}  {drop:>5}  {kind:5} {flags}", fg=color)
+    if report.breaches:
+        raise typer.Exit(code=1)
+
+
+@app.command("swan")
+def swan_cmd(
+    extract: bool = typer.Option(False, "--extract", help="Label new stories first."),
+    backfill: bool = typer.Option(
+        False, "--backfill", help="Label EVERY unlabelled story (minutes; a few cents)."
+    ),
+    study: bool = typer.Option(
+        False, "--study", help="Score every edge of the driver map against what happened next."
+    ),
+    history: int = typer.Option(
+        0, "--history", help="Fill in this many past weeks of states (marked backfilled)."
+    ),
+    horizon: int = typer.Option(8, "--horizon", help="Study horizon in weeks."),
+) -> None:
+    """White Swan: what is moving each category (drivers, news signals, market sensors)."""
+    from moi.db import connect
+    from moi.swan.state import SwanData, assess_swan, log_states, render_swan
+
+    if backfill:
+        from moi.swan.extract import backfill as run_backfill
+
+        typer.echo(f"Labelled {run_backfill()} stories.")
+    con = connect()
+    if extract:
+        from moi.swan.extract import extract_pending
+
+        labelled, pending = extract_pending(con)
+        typer.echo(f"Labelled {labelled} stories ({pending} still pending).")
+    data = SwanData.load(con)
+    report = assess_swan(con, data=data)
+    log_states(con, report)
+    if history:
+        from moi.swan.state import backfill_history
+
+        typer.echo(f"Backfilled {backfill_history(con, weeks=history, data=data)} past weeks.")
+    typer.echo(render_swan(report))
+    if study:
+        from moi.swan.study import render_study, run_study
+
+        typer.echo("")
+        typer.echo(render_study(run_study(con, horizon_weeks=horizon, data=data)))
+
+
+@app.command("learn")
+def learn_cmd() -> None:
+    """Learning loop: score due predictions, then show attribution, ledger and trials."""
+    from moi.db import connect
+    from moi.learn.ledger import score_due
+    from moi.learn.report import render_learning
+
+    con = connect()
+    scored = score_due(con)
+    if scored:
+        typer.echo(f"Scored {scored} predictions that came due.\n")
+    typer.echo(render_learning(con) or "Nothing recorded yet — run `moi weekly` first.")
 
 
 @app.command("queue")

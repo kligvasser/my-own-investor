@@ -59,6 +59,15 @@ def execute_write(fn: Callable[[duckdb.DuckDBPyConnection], None]) -> None:
         con.close()
 
 
+def plain(text: object) -> str:
+    """Text from outside (headlines, market titles, model prose), safe for ``st.markdown``.
+
+    Streamlit already escapes raw HTML. A markdown image would still make the browser
+    fetch a remote URL when the page opens, so images are defused.
+    """
+    return str(text).replace("![", "!\\[")
+
+
 def busy_note() -> None:
     st.info(
         "⏳ A pipeline job is holding the database — this view loads again when it "

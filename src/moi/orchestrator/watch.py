@@ -1,4 +1,4 @@
-"""Urgent watcher — cheap daily trigger checks between weekly runs (PLAN §7).
+"""Urgent watcher — cheap daily trigger checks between weekly runs.
 
 Alerts are deduplicated via the ``alerts_sent`` table: the same (kind, key) is not
 re-sent within its cool-down, so a stale table or a 3-day filing window doesn't
@@ -7,13 +7,18 @@ retrain the reader to ignore Telegram.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
 import duckdb
 
 from moi.ingest.quality import check_freshness, price_gaps
 from moi.logging import get_logger
+
+if TYPE_CHECKING:
+    from moi.risk.engine import RiskReport
 
 log = get_logger(__name__)
 
@@ -24,9 +29,10 @@ RESEND_AFTER = timedelta(days=3)  # cool-down before an identical alert repeats
 @dataclass(frozen=True)
 class Alert:
     kind: str  # big_move | whale_filing | data_quality | stuck_order | stale_approval
-    #           | market_rotation | external_move
+    #           | market_rotation | external_move | risk | jump_in | white_swan | watch_error
     message: str
     key: str = ""  # dedup key within kind (defaults to the message)
+    resend_after: timedelta | None = None  # cool-down for this alert (default RESEND_AFTER)
 
     @property
     def dedup_key(self) -> str:
@@ -167,7 +173,7 @@ def _fresh(con: duckdb.DuckDBPyConnection, alerts: list[Alert]) -> list[Alert]:
             "SELECT last_sent FROM alerts_sent WHERE kind = ? AND key = ?",
             [a.kind, a.dedup_key],
         ).fetchone()
-        if row and now - row[0] < RESEND_AFTER:
+        if row and now - row[0] < (a.resend_after or RESEND_AFTER):
             continue
         con.execute(
             "INSERT OR REPLACE INTO alerts_sent (kind, key, last_sent) VALUES (?, ?, ?)",
@@ -207,17 +213,133 @@ def external_move_alerts(con: duckdb.DuckDBPyConnection, days: int = 3) -> list[
     return out
 
 
+STANDING = timedelta(days=7)  # a breach that persists is repeated weekly, not daily
+
+
+def _breach_key(breach: str, report: RiskReport) -> str:
+    """What a breach is about, without the numbers that change every day.
+
+    A new stop or a second cluster over its cap is a new alert; the same breach with a
+    slightly different percentage is not.
+    """
+    kind = breach.split(":", 1)[0]
+    if kind == "STOP":
+        return kind + ":" + ",".join(sorted(p.ticker for p in report.positions if p.stop_hit))
+    if kind == "SIZE":
+        return kind + ":" + ",".join(sorted(p.ticker for p in report.positions if p.over_cap))
+    if kind == "CONCENTRATION":
+        return breach.split(" is ", 1)[0]
+    return kind
+
+
+def risk_alerts(con: duckdb.DuckDBPyConnection) -> list[Alert]:
+    """Rule breaches (blind account, drawdown, stops, concentration) and entry signals.
+
+    A standing breach repeats weekly rather than daily: loud enough to act on, not
+    loud enough to mute.
+    """
+    from moi.risk.engine import assess
+    from moi.risk.policy import get_policy
+
+    policy = get_policy()
+    report = assess(con, policy)
+    alerts = [
+        Alert("risk", breach, key=_breach_key(breach, report), resend_after=STANDING)
+        for breach in report.breaches
+    ]
+    for c in report.clusters:
+        if c.allowed_tranches > 0:
+            alerts.append(
+                Alert(
+                    "jump_in",
+                    f"Entry gate open for {c.name}: {c.trend.proxy} trend allows "
+                    f"{c.allowed_tranches}/{policy.entry.tranches} of the stock sleeve "
+                    f"({c.trend.proxy} {c.trend.price:,.0f})",
+                    key=f"{c.name}:{c.allowed_tranches}",
+                    resend_after=STANDING,
+                )
+            )
+    return alerts
+
+
+def swan_alerts(con: duckdb.DuckDBPyConnection) -> list[Alert]:
+    """A category's drivers have just turned negative for long enough to matter.
+
+    Reads the logged states (``moi.swan``) instead of recomputing them, so the watcher
+    stays cheap. Fires on the turn: negative now and a week ago, not negative before.
+    """
+    from moi.swan.config import get_swan_config
+
+    cfg = get_swan_config()
+    latest = con.execute("SELECT max(as_of) FROM swan_states").fetchone()
+    if not latest or latest[0] is None:
+        return []
+    as_of = latest[0]
+
+    def reading(key: str, weeks_back: int) -> tuple[int, str | None] | None:
+        return con.execute(
+            """SELECT state, detail FROM swan_states
+               WHERE scope = 'category' AND key = ? AND as_of <= ?
+               ORDER BY as_of DESC LIMIT 1""",
+            [key, as_of - timedelta(weeks=weeks_back)],
+        ).fetchone()
+
+    alerts: list[Alert] = []
+    span = max(cfg.persist_weeks - 1, 1)
+    for key, cat in cfg.categories.items():
+        now, held, before = reading(key, 0), reading(key, span), reading(key, span + 1)
+        if not now or not held or now[0] >= 0 or held[0] >= 0:
+            continue
+        if before and before[0] < 0:
+            continue  # already negative before: the turn was reported then
+        effect = "adds are blocked" if cfg.binding else "shadow mode, no order changed"
+        alerts.append(
+            Alert(
+                "white_swan",
+                f"White Swan: {cat.name} ({cat.proxy}) drivers negative for "
+                f"{cfg.persist_weeks}+ weeks ({now[1] or 'n/a'}) — {effect}",
+                # The turn condition holds for a week of nightly runs: say it once.
+                key=key,
+                resend_after=timedelta(days=30),
+            )
+        )
+    return alerts
+
+
+TRIGGERS: tuple[tuple[str, Callable[[duckdb.DuckDBPyConnection], list[Alert]]], ...] = (
+    ("big moves", big_move_alerts),
+    ("whale filings", whale_filing_alerts),
+    ("data quality", data_quality_alerts),
+    ("execution", execution_alerts),
+    ("market rotation", market_rotation_alerts),
+    ("external moves", external_move_alerts),
+    ("risk rules", risk_alerts),
+    ("white swan", swan_alerts),
+)
+
+
 def run_watch(con: duckdb.DuckDBPyConnection) -> list[Alert]:
-    """Evaluate all triggers; notify anything that fired and isn't a recent repeat."""
-    alerts = _fresh(
-        con,
-        big_move_alerts(con)
-        + whale_filing_alerts(con)
-        + data_quality_alerts(con)
-        + execution_alerts(con)
-        + market_rotation_alerts(con)
-        + external_move_alerts(con),
-    )
+    """Evaluate all triggers; notify anything that fired and isn't a recent repeat.
+
+    Each trigger runs on its own: a broken one (a config typo, a missing table) is
+    reported as an alert itself and never silences a stop or a drawdown warning.
+    """
+    found: list[Alert] = []
+    for name, trigger in TRIGGERS:
+        try:
+            found += trigger(con)
+        except Exception as exc:
+            log.error("watch_trigger_failed", trigger=name, error=str(exc)[:200])
+            found.append(
+                Alert(
+                    "watch_error",
+                    f"The {name} check failed ({type(exc).__name__}) — its alerts are "
+                    "missing until this is fixed",
+                    key=name,
+                    resend_after=STANDING,
+                )
+            )
+    alerts = _fresh(con, found)
     if alerts:
         from moi.report.notify import send
 

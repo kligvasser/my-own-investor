@@ -4,8 +4,15 @@
 
 per_ticker:
   enabled: true
+  include_etfs: true   # also the tradable core ETFs, so every category has a news flow
   url_template: "https://feeds.finance.yahoo.com/rss/2.0/headline?s={ticker}&region=US&lang=en-US"
 
 sector_feeds:
   - {name: datacenterknowledge, url: "https://www.datacenterknowledge.com/rss.xml"}
   - {name: semiengineering, url: "https://semiengineering.com/feed/"}
+  # Macro and sector feeds for the White Swan drivers (rates, growth, oil, policy).
+  - {name: fed_press, url: "https://www.federalreserve.gov/feeds/press_all.xml"}
+  - {name: cnbc_economy, url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258"}
+  - {name: cnbc_energy, url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19836768"}
+  - {name: cnbc_health, url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000108"}
+  - {name: eia_today, url: "https://www.eia.gov/rss/todayinenergy.xml"}

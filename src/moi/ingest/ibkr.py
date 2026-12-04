@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from moi.config import IBKRSettings, get_settings
@@ -31,6 +31,8 @@ class AccountInfo:
     net_liquidation: float | None
     total_cash: float | None
     positions: list[tuple[str, float, float]]  # (symbol, position, avg_cost)
+    # Live market value per symbol from the broker's portfolio feed (may be partial).
+    market_values: dict[str, float] = field(default_factory=dict)
 
 
 @contextmanager
@@ -81,11 +83,20 @@ def ping(settings: IBKRSettings | None = None) -> AccountInfo:
         positions = [
             (p.contract.symbol, float(p.position), float(p.avgCost)) for p in ib.positions()
         ]
+        market_values: dict[str, float] = {}
+        try:
+            for item in ib.portfolio():
+                value = _to_float(getattr(item, "marketValue", None))
+                if value:
+                    market_values[item.contract.symbol] = value
+        except Exception as exc:  # the feed is a nicety; closes are the fallback
+            log.warning("ibkr_portfolio_values_unavailable", error=type(exc).__name__)
         info = AccountInfo(
             account=account,
             net_liquidation=_to_float(summary.get("NetLiquidation")),
             total_cash=_to_float(summary.get("TotalCashValue")),
             positions=positions,
+            market_values=market_values,
         )
     log.info("ibkr_ping_ok", account=info.account, positions=len(info.positions))
     return info

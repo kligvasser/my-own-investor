@@ -216,7 +216,10 @@ def sync_broker_moves(con: duckdb.DuckDBPyConnection) -> int:
         detected = detect_external_moves(con)
         matched = match_moves_to_suggestions(con)
         run.add_rows(detected)
-        run.detail = f"snapshot={'ok' if fresh else 'tws-down'} matched={matched}"
+        if not fresh:
+            # Never a silent green: without a snapshot the system cannot see the book.
+            run.add_failures()
+        run.detail = f"snapshot={'ok' if fresh else 'FAILED (TWS unreachable)'} matched={matched}"
     if detected:
         log.info("external_moves_detected", count=detected, matched=matched)
     return detected

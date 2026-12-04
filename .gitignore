@@ -1,4 +1,4 @@
-# --- Secrets & local config (see plan §8) ---
+# --- Secrets & local config (never commit) ---
 .env
 .env.*
 !.env.example

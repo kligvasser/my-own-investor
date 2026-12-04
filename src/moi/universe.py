@@ -21,6 +21,8 @@ class Instrument:
     name: str | None
     sub_sector: str | None
     is_benchmark: bool
+    tradable_etf: bool = False  # ETF the executor may trade (core / cash / theme proxy)
+    etf_role: str | None = None  # 'core' | 'cash' | 'theme'
 
 
 def load_universe(path: Path | None = None) -> list[Instrument]:
@@ -36,6 +38,21 @@ def load_universe(path: Path | None = None) -> list[Instrument]:
                 name=entry.get("name"),
                 sub_sector=None,
                 is_benchmark=True,
+                tradable_etf=bool(entry.get("tradable", False)),
+                etf_role=entry.get("role") if entry.get("tradable") else None,
+            )
+        )
+    for entry in data.get("core_etfs", []) or []:
+        # Stored as benchmarks so stock-only logic keeps ignoring them; `tradable_etf`
+        # is what admits them to the core rotation and the executor whitelist.
+        instruments.append(
+            Instrument(
+                ticker=entry["ticker"].upper(),
+                name=entry.get("name"),
+                sub_sector="core",
+                is_benchmark=True,
+                tradable_etf=True,
+                etf_role=entry.get("role", "core"),
             )
         )
     for sub_sector, entries in (data.get("sub_sectors") or {}).items():
@@ -63,6 +80,11 @@ def candidate_tickers(path: Path | None = None) -> list[str]:
     return [i.ticker for i in load_universe(path) if not i.is_benchmark]
 
 
+def tradable_etf_tickers(path: Path | None = None) -> list[str]:
+    """ETFs the system may trade (core rotation, cash parking, theme proxies)."""
+    return [i.ticker for i in load_universe(path) if i.tradable_etf]
+
+
 def all_tickers(path: Path | None = None) -> list[str]:
     """Return every ticker we need prices for (candidates + benchmarks)."""
     return [i.ticker for i in load_universe(path)]
@@ -86,16 +108,28 @@ def sync_universe(con: duckdb.DuckDBPyConnection, path: Path | None = None) -> i
         con.execute(
             """
             INSERT INTO universe
-                (ticker, name, sub_sector, is_benchmark, active, first_seen, last_seen)
-            VALUES (?, ?, ?, ?, TRUE, ?, ?)
+                (ticker, name, sub_sector, is_benchmark, tradable_etf, etf_role,
+                 active, first_seen, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, TRUE, ?, ?)
             ON CONFLICT (ticker) DO UPDATE SET
                 name = excluded.name,
                 sub_sector = excluded.sub_sector,
                 is_benchmark = excluded.is_benchmark,
+                tradable_etf = excluded.tradable_etf,
+                etf_role = excluded.etf_role,
                 active = TRUE,
                 last_seen = excluded.last_seen
             """,
-            [inst.ticker, inst.name, inst.sub_sector, inst.is_benchmark, today, today],
+            [
+                inst.ticker,
+                inst.name,
+                inst.sub_sector,
+                inst.is_benchmark,
+                inst.tradable_etf,
+                inst.etf_role,
+                today,
+                today,
+            ],
         )
 
     # Deactivate anything previously tracked but now removed from the YAML.

@@ -82,7 +82,9 @@ def collect_macro(con: duckdb.DuckDBPyConnection, config_path: Path | None = Non
                     log.info("macro_stored", series=sid, points=written)
                 except Exception as exc:
                     run.add_failures()
-                    log.warning("macro_failed", series=sid, error=str(exc))
+                    # Never log str(exc): the request URL carries the API key.
+                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                    log.warning("macro_failed", series=sid, error=type(exc).__name__, status=status)
         run.add_rows(total)
         run.detail = f"series={len(series)}"
     return total

@@ -7,3 +7,6 @@ series:
   - {id: CPIAUCSL,      name: "CPI (all urban consumers)"}
   - {id: UNRATE,        name: "Unemployment rate"}
   - {id: BAMLH0A0HYM2,  name: "High-yield credit spread"}
+  # White Swan market sensors (config/swan.yaml)
+  - {id: DCOILWTICO,    name: "WTI crude oil price"}
+  - {id: DTWEXBGS,      name: "Broad US dollar index"}

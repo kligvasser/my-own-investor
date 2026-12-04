@@ -21,6 +21,11 @@ def configure_logging(level: str = "INFO", *, json: bool = False) -> None:
         level=getattr(logging, level.upper(), logging.INFO),
     )
 
+    # httpx logs every request URL at INFO, and some collectors (FRED) carry the API
+    # key in the query string: keep those lines out of the job logs.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
     renderer: structlog.types.Processor = (
         structlog.processors.JSONRenderer() if json else structlog.dev.ConsoleRenderer()
     )

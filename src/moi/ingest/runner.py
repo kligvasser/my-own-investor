@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timedelta
 
 import duckdb
 
@@ -11,6 +12,36 @@ from moi.logging import get_logger
 from moi.universe import sync_universe
 
 log = get_logger(__name__)
+
+RETRY_DAYS = 14  # how far back the nightly job looks for stories still to label
+
+
+def _run_watch(con: duckdb.DuckDBPyConnection) -> list[object]:
+    from moi.orchestrator.watch import run_watch
+
+    return list(run_watch(con))
+
+
+def _run_swan(con: duckdb.DuckDBPyConnection) -> int:
+    """Label the day's new stories and log where every driver and category stands."""
+    from moi.swan.extract import extract_pending
+    from moi.swan.state import assess_swan, log_states
+
+    # Nightly, only recent stories: one the model keeps skipping is not re-sent forever
+    # (`moi swan --backfill` covers the full history on demand).
+    since = datetime.now() - timedelta(days=RETRY_DAYS)
+    labelled, pending = extract_pending(con, since=since)
+    log_states(con, assess_swan(con))
+    if pending and not labelled:
+        # States were still logged from what is stored, but the step must not read "ok".
+        raise RuntimeError(f"story labelling returned nothing for {pending} stories")
+    return labelled
+
+
+def _score_predictions(con: duckdb.DuckDBPyConnection) -> int:
+    from moi.learn.ledger import score_due
+
+    return score_due(con)
 
 
 def collect_everything(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
@@ -45,6 +76,13 @@ def collect_everything(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
         # Last: slowest step (external last30days engine, minutes per ticker) — its
         # per-ticker cadence window keeps most nightly runs a no-op.
         ("social", lambda: collect_social(con)),
+        # White Swan: after news and macro, so the day's stories and sensor data are in.
+        # Logging the states nightly is what makes the record forward-looking.
+        ("swan", lambda: _run_swan(con)),
+        ("learn", lambda: _score_predictions(con)),
+        # Urgent triggers ride on the nightly run: the standalone `moi watch` was never
+        # scheduled, so stops, drawdown and a blind account would go unreported.
+        ("watch", lambda: len(_run_watch(con))),
     ]
     results: list[tuple[str, str]] = []
     for name, fn in steps:

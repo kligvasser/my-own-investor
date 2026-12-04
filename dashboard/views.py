@@ -7,7 +7,7 @@ import json
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from common import DBBusy, execute_write, page, q, read_connection
+from common import DBBusy, execute_write, page, plain, q, read_connection
 
 from moi.config import ROOT
 
@@ -38,7 +38,7 @@ def weekly_report() -> None:
     right.download_button(
         "HTML (phone)", html, file_name=html_path.name, mime="text/html", width="stretch"
     )
-    st.markdown(text)
+    st.markdown(plain(text))
 
 
 # --------------------------------------------------------------------------- #
@@ -78,9 +78,9 @@ def approval_queue() -> None:
                 score = f"{r['score']:.3f}" if pd.notna(r["score"]) else "—"
                 st.caption(f"{cw} → {tw}{size} · score {score} · {r['confidence']}")
                 if r["thesis"]:
-                    st.markdown(f"**Thesis:** {r['thesis']}")
+                    st.markdown(f"**Thesis:** {plain(r['thesis'])}")
                 if r["bear_case"]:
-                    st.markdown(f"**Bear case:** {r['bear_case']}")
+                    st.markdown(f"**Bear case:** {plain(r['bear_case'])}")
             with right:
                 sid = r["id"]
                 _decide_button("✅ Approve", f"a{sid}", sid, "APPROVED")
@@ -479,11 +479,8 @@ def _manage_markets() -> None:
             note = f"ends {r['end_date']:%b %d}" if pd.notna(r["end_date"]) else "open-ended"
         c1, c2 = st.columns([6, 1])
         prob = f"{r['prob']:.0%}" if pd.notna(r["prob"]) else "—"
-        c1.markdown(
-            f"{dot} **{prob}** · {r['question'] or r['slug']}  \n"
-            f"<small>{r['category']} · {note}</small>",
-            unsafe_allow_html=True,
-        )
+        c1.markdown(f"{dot} **{prob}** · {plain(r['question'] or r['slug'])}")
+        c1.caption(f"{r['category']} · {note}")
         if c2.button("Remove", key=f"pmrm{r['slug']}"):
             remove_market_from_config(str(r["slug"]))
             st.rerun()
@@ -505,11 +502,8 @@ def _manage_markets() -> None:
             continue
         c1, c2, c3 = st.columns([5, 2, 1])
         ends = f" · ends {res['end_date']:%b %d}" if res["end_date"] else ""
-        c1.markdown(
-            f"{res['question']}  \n<small>${res['volume'] / 1e6:.1f}M volume{ends} · "
-            f"`{res['slug'][:60]}`</small>",
-            unsafe_allow_html=True,
-        )
+        c1.markdown(plain(res["question"]))
+        c1.caption(f"${res['volume'] / 1e6:.1f}M volume{ends} · {res['slug'][:60]}")
         existing = sorted({str(c) for c in rows["category"].dropna()} | {"other"})
         category = c2.selectbox(
             "category", existing, key=f"pmcat{res['slug']}", label_visibility="collapsed"

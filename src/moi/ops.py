@@ -45,6 +45,7 @@ TABLE_TO_JOB = {
     "polymarket_series": "collect.polymarket",
     "news_items": "collect.news",
     "macro_series": "collect.macro",
+    "social_signals": "collect.social",
 }
 
 

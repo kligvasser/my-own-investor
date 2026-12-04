@@ -1,8 +1,8 @@
 # my-own-investor — Implementation Plan
 
-Companion to [PLAN.md](PLAN.md) (architecture and rationale). This document is the
-build order: phases, tasks, files, and the acceptance gate that must pass before the
-next phase starts.
+The build log: phases, tasks, files, and the acceptance gate each phase had to pass.
+How the system works today is in [ARCHITECTURE.md](ARCHITECTURE.md); section numbers
+below (PLAN §N) refer to the original design in [PLAN.md](PLAN.md).
 
 > **Status (2026-07-11): Phases 0–4 complete, all gates passed.** Phase 5
 > (evaluation) is the current phase — it is calendar time, not code:
@@ -342,6 +342,51 @@ safety-rail violations; you still *want* to read the Monday report (UX gate).
 - [ ] Scale in thirds over ~6 weeks only while live matches paper
 - [ ] Quarterly: re-validate model (walk-forward re-fit), refresh universe & whale list,
   review costs (API subscriptions, LLM tokens)
+
+---
+
+## Phase 7 — Risk rules, diversified core, White Swan, learning loop
+
+Built after the first live deployment showed the system had a stock picker and no
+account-level risk control. The ranking still proposes; these layers decide.
+
+### Tasks
+- [x] **Risk engine** (`moi.risk`, `config/risk.yaml`): account drawdown ladder,
+  look-through cluster caps, stock-sleeve cap, trailing stops with a re-buy lockout,
+  two-speed trend gate with staged tranches, blind-account detection; `moi risk`
+- [x] **Executor rails**: tradable-ETF whitelist, whole-account sizing, no-margin cash check
+- [x] **Diversified core** (`moi.core.rotation`, `config/core.yaml`): monthly ETF rotation with
+  a trend filter, T-bill parking, staged entries, clamped by the risk verdict
+- [x] **Watcher on the nightly job**: rule breaches, entry signals, alerts to a log and
+  a desktop banner when Telegram is not configured
+- [x] **White Swan** (`moi.swan`, `config/swan.yaml`): driver/category map; story
+  de-duplication; schema-constrained extraction on a cheap model (extract, never
+  forecast); self-calibrating market sensors; shift-versus-baseline news states;
+  asymmetric gate; event study of every edge (`moi swan --study`)
+- [x] **Learning loop** (`moi.learn`, `config/experiments.yaml`): prediction ledger,
+  P&L attribution, shadow book, rules on trial; `moi learn`
+- [x] **Policy backtest** (`moi backtest policy`): the account rules replayed on ETF
+  history with the live rule functions, with ablations and stress windows
+- [x] Dashboard pages: Risk, White Swan, Learning loop
+- [x] **Review pass (three independent reviewers; about 30 confirmed findings fixed):**
+  model calls given no tools and no inherited permissions; order account verified
+  against the broker session; one order per ticker; approvals void after a rerun;
+  `ibkr.readonly` made a real rail; dashboard bound to localhost; HTML report escaped;
+  drawdown ladder no longer starves the core on rotation; holdings outside the system
+  counted in caps, exposure and cash; deposits and withdrawals excluded from the
+  drawdown; trend gate starts closed; small risk-driven trims proposed; backtest
+  month-ends and stop aligned with live; ledger settles only on fresh prices; story
+  de-duplication no longer merges opposite headlines; strict `swan.yaml` validation;
+  alert checks isolated from each other. Tests 183 → 223.
+- [ ] Survivorship-free stock universe (needs a source of delisted tickers)
+- [ ] Telegram alerts
+
+### Gate
+A rule that can add risk or change sizing stays in shadow until its ledger source has
+the number of scored claims and the hit rate set in `config/experiments.yaml`; flipping
+it to binding is a human edit, recorded in git. Rules that only reduce risk are live at
+once and measured for what they cost. The policy backtest is an upper bound (the rules
+were designed in hindsight); the ledger is the evidence.
 
 ---
 

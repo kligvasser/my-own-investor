@@ -1,90 +1,44 @@
 # my-own-investor (`moi`)
 
-**An AI-assisted, human-approved portfolio copilot for Interactive Brokers.**
+**A rule-based, human-approved portfolio copilot for Interactive Brokers.**
 
-`moi` scans markets, SEC filings, prediction markets, and news for a focused universe of
-small/mid-cap **hardware companies** (AI compute, data-center power & cooling, optical
-interconnect, networking, storage, fab equipment). Once a week it ranks candidates with a
-validated quantitative signal, lets Claude agents argue the bull *and* bear case for every
-proposed trade, and queues suggestions on a dashboard. **Nothing ever trades without your
-explicit per-order approval** — and a stack of hard-coded safety rails beneath that.
+Every week `moi` reads the market, applies a fixed set of risk rules, and queues buy and
+sell suggestions on a dashboard. You approve or reject each one. Nothing trades without
+your click.
 
-![Approval queue — every suggestion ships with a thesis and a red-team bear case](docs/assets/dashboard.png)
+![Approval queue](docs/assets/dashboard.png)
 
-## How it works
+## How it decides
 
-```
-nightly            weekly (Saturday)                            you
-───────            ─────────────────────────────────────────    ──────────────
-collectors   ──►   features ──► composite score ──► portfolio   dashboard:
-prices, 13F,       (point-in-time, leakage-tested)  (regime-    review thesis,
-insiders,                                            scaled,    bear case &
-Polymarket,        full signal bundle ──► agents:    sector     risk grade,
-news, FRED,        theses, bear cases, risk vet,     caps)      approve/reject
-social, broker     holdings exit review, PM summary             → moi execute
-snapshots                                                         (or IB portal —
-                   decision review: every past call             detected & scored
-                   marked to market vs SPY                        automatically)
-```
+1. **Risk rules come first** ([config/risk.yaml](config/risk.yaml)). A 15% account
+   drawdown limit, caps on any single theme (counted whether held as stocks or as an
+   ETF), trailing stops, and a trend gate that says when to get back in and how much.
+2. **A diversified core** ([config/core.yaml](config/core.yaml)). About 70% of the
+   account rotates monthly across sector, international, bond, gold and commodity ETFs,
+   by momentum with a trend filter. A slot with no good pick sits in T-bills.
+3. **A capped stock sleeve** ([config/universe.yaml](config/universe.yaml)). At most 30%
+   in ranked small and mid-cap hardware stocks.
+4. **White Swan** ([config/swan.yaml](config/swan.yaml)). A map of what moves each
+   category: rates, credit, oil, AI spending and so on. A cheap model reads every news
+   story and records which drivers it reports a change in. It can block adding to a
+   category whose drivers turned negative. It runs in shadow mode until it earns trust.
+5. **A learning loop** ([config/experiments.yaml](config/experiments.yaml)). Every rule
+   output is saved as a checkable claim ("X beats Y over N days") and scored when due.
+   A rule that fails its bar gets removed; a shadow rule that passes gets switched on.
 
-- **Data** — daily prices (yfinance/IBKR), whale 13F holdings with quarter-over-quarter
-  diffs and insider Form 4s (SEC EDGAR), congressional trades (optional, Quiver/Unusual
-  Whales), Polymarket event probabilities, RSS news, FRED macro, and community sentiment
-  (Reddit/HN/StockTwits/GitHub via a pinned [last30days](https://github.com/mvanhorn/last30days-skill)
-  engine — per-source outcomes stored so a failed source is never mistaken for silence).
-  All idempotent upserts into a single DuckDB file.
-- **Signal** — a zero-parameter cross-sectional rank composite (52-week-high proximity,
-  26/52-week momentum, small-size tilt). Out-of-sample rank-IC ≈ 0.06 (t ≈ 3.8) under
-  purged walk-forward evaluation; a LightGBM challenger is evaluated alongside and gets
-  promoted only if it beats the composite out-of-sample (so far it hasn't — by a lot).
-- **Judgment** — LLM agents (Claude Agent SDK) narrate and critique the numbers; they
-  never compute them and have no trading tools. Every digest (holdings, whales,
-  insiders, macro, prediction markets, news) is assembled into one signal bundle
-  *before* any agent runs, so every judgment weighs the complete picture. Each
-  proposed action — buys **and** sells — carries a direction-aware thesis, a specific
-  bear-case objection, and a risk-officer confidence grade (strong/moderate/weak);
-  every *held* position additionally gets a KEEP/WATCH/EXIT review each week, so
-  deteriorating holdings are flagged even when the quant diff proposes nothing.
-- **Execution** — approval queue → `moi execute` places limit-GTC orders. Paper accounts
-  by default; live trading requires an explicit `MOI_ALLOW_LIVE` opt-in and still passes
-  every rail below on each order.
-- **Accountability** — the dashboard tracks the real account: per-holding P&L and
-  trailing returns (1W–1Y) vs SPY, plus a journal of every suggestion, decision, and
-  order ever made. Every approve/reject is then **marked to market**: the Journal's
-  decision scorecard tracks each decision's forward alpha vs SPY (approvals judged by
-  the alpha they earned, rejections by the alpha they dodged), and the weekly report
-  replays the running score to the agents so past mistakes inform new judgments.
-  Trades made **directly in the IB portal** are followed silently too — nightly
-  account snapshots are diffed, changes moi's own orders don't explain are matched to
-  a recent approved suggestion (upgrading it to EXECUTED) or tracked as UNADVISED
-  moves, and both are scored identically. The
-  weekly report ships as markdown **and** a self-contained, phone-friendly HTML file
-  (dark-mode aware, no external assets) — downloadable from the dashboard or straight
-  out of `reports/`.
-- **Operations** — a Mission Control page shows every connection (broker, EDGAR, FRED,
-  agents, scheduler) green/red, a data-freshness board, and one-click buttons that run
-  the pipeline as background jobs with a live log.
+Claude agents then write a thesis, a bear case and a confidence grade for each
+suggestion. They explain the rules. They cannot change them.
 
-## Safety model
+## Safety
 
-Enforced in code, covered by tests, and proven against a live gateway:
-
-1. Only `APPROVED` suggestions are executable — approval is a human click, always —
-   and approvals expire after 7 days (stale theses don't trade)
-2. Ticker whitelist: active universe members only, benchmark ETFs excluded
-3. No shorting — sells capped at held quantity
-4. Per-order and per-day dollar caps (an order whose fate is unknown after a
-   mid-submit failure keeps consuming the daily budget until reconciled)
-5. A kill switch (`moi kill on` / dashboard) that blocks everything — backed by a
-   filesystem sentinel so it works even while the database is locked
-6. Paper accounts (`DU…`) only, unless `allow_live` is explicitly set — and live
-   batches are printed in full and require typed confirmation
-7. Optional arming rail: with `MOI_TRADING_UNLOCK_KEY` set, live execution also
-   requires `moi unlock` (or the dashboard unlock), which opens a 60-minute window
-8. Orders are sized from **live broker state** at execution time (held quantity ×
-   latest close), never from week-old stored weights — a stale or fresh-build
-   suggestion cannot double-buy an existing position; prices older than 7 days refuse
-   to size anything
+- Only suggestions you approved can execute, and approvals expire after 7 days.
+- Paper accounts by default. Live trading needs an explicit opt-in, a typed
+  confirmation, and optionally a timed unlock key.
+- No shorting, no margin, per-order and per-day dollar caps, a ticker whitelist.
+- Order placement is off until you set `MOI_IBKR__READONLY=false`.
+- The dashboard serves this machine only.
+- Orders are sized from live broker state, never from stored weights.
+- A kill switch (`moi kill on`) blocks everything.
 
 ## Quickstart
 
@@ -92,58 +46,46 @@ Enforced in code, covered by tests, and proven against a live gateway:
 conda env create -f environment.yaml && conda activate my-own-investor
 pip install -e ".[dev]"
 
-cp .env.example .env            # set MOI_EDGAR_IDENTITY (+ optional API keys)
+cp .env.example .env     # set MOI_EDGAR_IDENTITY, optional API keys
 moi db init
-moi collect all                 # prices, filings, Polymarket, news, macro
-moi weekly --no-llm             # first report without LLM narration
-moi dashboard                   # browse it
+moi collect all          # prices, filings, news, macro
+moi weekly --no-llm      # first report, numbers only
+moi dashboard
 ```
 
-Full setup (IBKR gateway, API keys, nightly/weekly scheduling): **[docs/SETUP.md](docs/SETUP.md)**
+Broker, API keys and scheduling: [docs/SETUP.md](docs/SETUP.md).
 
-## CLI at a glance
+## Everyday commands
 
 | Command | What it does |
 |---|---|
-| `moi run` | **The one-shot:** collect all data → report + suggestions → urgent triggers |
-| `moi collect all` | Refresh every data source (nightly job) |
-| `moi collect social [TICKERS]` | Community sentiment sweep (last30days engine; holdings + target names) |
-| `moi collect broker` | Snapshot the IBKR account; detect & score trades made outside moi |
-| `moi weekly [--collect]` | Report pipeline only (what `moi run` wraps) |
-| `moi dashboard` | Streamlit UI — Mission control (status, one-click pipeline), report, approval queue, holdings, decision scorecard, research |
-| `moi ml scores` / `moi ml train` | Latest ranking / composite-vs-challenger evaluation |
-| `moi backtest run` | Walk-forward backtest vs baselines (gated) |
-| `moi approve/reject <id>` | Decide a suggestion (also available in the UI) |
-| `moi execute` | Place approved orders (all rails apply; live batches need confirmation) |
-| `moi unlock` / `moi lock` | Open/close the timed live-execution window |
-| `moi orders --sync` | Reconcile fills with the broker (incl. GTC fills from prior sessions) |
-| `moi watch` | Urgent triggers: big moves, whale filings, data gaps, stuck orders |
-| `moi kill on\|off` | Kill switch (works even while the DB is locked) |
-| `moi status` | Data-freshness board |
+| `moi run` | Collect data, write the weekly report, queue suggestions |
+| `moi dashboard` | Review and approve suggestions, see holdings, rules and results |
+| `moi risk` | Drawdown, concentration, stops, and whether re-entry is allowed |
+| `moi swan` | What is moving each category right now |
+| `moi learn` | How past claims turned out, and which rules are passing |
+| `moi execute` | Place approved orders |
+| `moi watch` | Urgent alerts: stops hit, drawdown, big moves, a blind account |
+| `moi kill on\|off` | Kill switch |
 
-## Project documentation
+`moi --help` lists the rest.
 
-- **[docs/PLAN.md](docs/PLAN.md)** — architecture, data sources, ML design, related work
-- **[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)** — phased build plan with acceptance
-  gates (phases 0–4 complete; phase 5 = paper-trade evaluation in progress)
-- **[docs/SETUP.md](docs/SETUP.md)** — environment, IBKR, scheduling
-- `docs/backtests/` — dated, reproducible backtest reports
+## Documentation
 
-Weekly reports (`reports/`) and all market/portfolio data (`data/`) are private and
-git-ignored — they contain personal financial information.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the system works and where the code lives
+- [docs/SETUP.md](docs/SETUP.md): environment, broker, scheduling
+- [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md): build history with acceptance gates
+- [docs/backtests/](docs/backtests/): dated backtest reports
 
-## Honesty notes
+`reports/` and `data/` hold personal financial information and are git-ignored.
 
-The backtest window covers a single (bullish) regime, and the hand-curated universe
-implies survivorship bias in *absolute* returns — the strategy-vs-universe comparison is
-the fair one. Congressional-trade and 13F data arrive with mandated disclosure lags and
-are treated as features, never copy-trade signals.
+## Honest limits
 
-## Disclaimer
+The rules were written after a concentrated first deployment took a deep drawdown, with
+that episode in view. Backtests of rules chosen in hindsight flatter them. The evidence
+that counts is the prediction ledger, which only scores claims made in advance.
 
-This is a personal research tool. Its output is model-generated and **not financial
-advice**. Markets can and will take your money; nothing here changes that. Use at your
-own risk, paper-trade first, and read the bear cases.
+This is a personal research tool. Its output is not financial advice.
 
 ## License
 
