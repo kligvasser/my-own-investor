@@ -191,20 +191,131 @@ def test_etf_holdings_use_up_the_cluster_cap(db) -> None:
     assert report.satellite_target_cap == pytest.approx(0.05)
 
 
-def test_recently_sold_names_are_locked(db) -> None:
-    _universe(db, "AAA", "BBB")
+def _sold(db, ticker: str, thesis: str, days_ago: int = 3) -> None:
+    sid = f"s-{ticker}"
+    db.execute(
+        """INSERT INTO suggestions (id, created_at, week_end, ticker, action, thesis, status)
+           VALUES (?, ?, ?, ?, 'SELL', ?, 'EXECUTED')""",
+        [sid, NOW - timedelta(days=days_ago + 1), NOW.date(), ticker, thesis],
+    )
+    db.execute(
+        """INSERT INTO orders (order_id, suggestion_id, created_at, ticker, side, quantity,
+               status, filled_at)
+           VALUES (?, ?, ?, ?, 'SELL', 10, 'filled', ?)""",
+        [
+            f"o-{ticker}",
+            sid,
+            NOW - timedelta(days=days_ago),
+            ticker,
+            NOW - timedelta(days=days_ago),
+        ],
+    )
+
+
+def test_only_stop_exits_lock_a_name_out(db) -> None:
+    """A stop sale locks the name out; a rotation sale or a sale by hand does not."""
+    _universe(db, "AAA", "BBB", "CCC")
     _prices(db, "SMH", [100 + i * 0.5 for i in range(260)])
     _snapshot(db, NOW, 100_000, {"SMH": 1_000})
+    _sold(db, "AAA", "[RISK EXIT — trailing stop: -22% from its high since entry]")
+    _sold(db, "BBB", "[dropped from the target ranking]")
     db.execute(
         """INSERT INTO external_moves (id, detected_at, account, ticker, prev_qty, new_qty,
                delta_qty, est_price, est_value, prev_taken_at)
-           VALUES ('m1', ?, 'U1', 'AAA', 10, 0, -10, 10, 100, ?)""",
-        [datetime.now() - timedelta(days=3), datetime.now() - timedelta(days=4)],
+           VALUES ('m1', ?, 'U1', 'CCC', 10, 0, -10, 10, 100, ?)""",
+        [NOW - timedelta(days=3), NOW - timedelta(days=4)],
     )
     report = assess(db, _policy(), now=NOW)
-    target, notes = apply_policy({"AAA": 0.04, "BBB": 0.04}, {}, report)
-    assert "AAA" not in target and "BBB" in target
+    assert report.locked == {"AAA"}
+    target, notes = apply_policy({"AAA": 0.03, "BBB": 0.03, "CCC": 0.03}, {}, report)
+    assert "AAA" not in target and {"BBB", "CCC"} <= target.keys()
     assert "sold within" in notes["AAA"]
+
+
+def test_an_old_stop_no_longer_locks(db) -> None:
+    _universe(db, "AAA")
+    _prices(db, "SMH", [100 + i * 0.5 for i in range(260)])
+    _snapshot(db, NOW, 100_000, {"SMH": 1_000})
+    _sold(db, "AAA", "[RISK EXIT — trailing stop: -22%]", days_ago=60)
+    assert assess(db, _policy(), now=NOW).locked == set()
+
+
+def test_a_stale_proxy_holds_the_sleeve(db) -> None:
+    """Old proxy prices are not a closed gate: no buys, and no exits either."""
+    _universe(db, "AAA")
+    rising = [100 + i * 0.5 for i in range(260)]
+    for i, px in enumerate(rising):  # the series ends three weeks ago
+        db.execute(
+            "INSERT INTO prices_daily (ticker, date, close, source) VALUES ('SMH', ?, ?, 't')",
+            [NOW.date() - timedelta(days=21 + len(rising) - i), px],
+        )
+    _prices(db, "AAA", [50.0] * 40)
+    _snapshot(db, NOW, 100_000, {"AAA": 4_000})
+    report = assess(db, _policy(), now=NOW)
+    cluster = report.clusters[0]
+    assert not cluster.trend.known
+    assert any("trend unknown" in b for b in report.buy_blocks)
+    assert report.satellite_target_cap == pytest.approx(0.04)
+    target, notes = apply_policy({"AAA": 0.05}, {"AAA": 0.04}, report)
+    assert target == {"AAA": pytest.approx(0.04)}
+    assert not notes.get("AAA", "").startswith("RISK EXIT")
+
+
+def test_a_holding_with_stale_prices_gets_no_stop(db) -> None:
+    _universe(db, "AAA")
+    _prices(db, "SMH", [100 + i * 0.5 for i in range(260)])
+    for i, px in enumerate([100.0] * 30 + [60.0] * 5):  # a crash, but weeks ago
+        db.execute(
+            "INSERT INTO prices_daily (ticker, date, close, source) VALUES ('AAA', ?, ?, 't')",
+            [NOW.date() - timedelta(days=60 - i), px],
+        )
+    _snapshot(db, NOW, 100_000, {"AAA": 4_000})
+    report = assess(db, _policy(), now=NOW)
+    assert report.forced_exits == {}
+    assert any(b.startswith("STALE") and "AAA" in b for b in report.breaches)
+
+
+def test_a_stock_dropped_from_the_universe_keeps_its_stop(db) -> None:
+    _universe(db, "AAA")
+    db.execute("UPDATE universe SET active = FALSE WHERE ticker = 'AAA'")
+    _prices(db, "SMH", [100 + i * 0.5 for i in range(260)])
+    _prices(db, "AAA", [100.0] * 30 + [60.0] * 5)
+    _snapshot(db, NOW - timedelta(days=30), 100_000, {"AAA": 4_000})
+    _snapshot(db, NOW, 100_000, {"AAA": 2_400})
+    report = assess(db, _policy(), now=NOW)
+    assert "AAA" in report.forced_exits
+    assert report.satellite_weight == pytest.approx(0.024)
+
+
+def test_unmanaged_holdings_over_the_cap_are_named_for_manual_action(db) -> None:
+    _universe(db, "AAA")
+    _prices(db, "SMH", [100 + i * 0.5 for i in range(260)])
+    _snapshot(db, NOW, 100_000, {"SMH": 40_000, "XYZ": 5_000})
+    report = assess(db, _policy(), now=NOW)
+    breach = next(b for b in report.breaches if b.startswith("CONCENTRATION"))
+    assert "by hand" in breach and "SMH" in breach
+    assert [p.ticker for p in report.positions if not p.managed] == ["SMH", "XYZ"]
+    assert report.satellite_target_cap == 0.0
+
+
+def test_stocks_come_before_the_theme_etf(db) -> None:
+    """A theme ETF the rules trade does not crowd the stocks out of the cluster cap."""
+    _universe(db, "AAA")
+    db.execute(
+        "INSERT OR REPLACE INTO universe (ticker, is_benchmark, active, tradable_etf, etf_role) "
+        "VALUES ('SOXX', TRUE, TRUE, TRUE, 'theme')"
+    )
+    _prices(db, "SMH", [100 + i * 0.5 for i in range(260)])
+    _prices(db, "SOXX", [100 + i * 0.5 for i in range(260)])
+    _snapshot(db, NOW, 100_000, {"SOXX": 25_000})
+    policy = RiskPolicy(
+        policy_start=date(2026, 1, 1),
+        clusters={
+            "ai_tech": Cluster(proxy="SMH", universe=True, weights={"SMH": 1.0, "SOXX": 1.0})
+        },
+    )
+    report = assess(db, policy, now=NOW)
+    assert report.satellite_target_cap == pytest.approx(0.10)  # one tranche, not 5%
 
 
 def test_committed_policy_file_loads() -> None:

@@ -149,3 +149,23 @@ def test_watch_alert_for_recent_unadvised_move(db) -> None:
     (alert,) = external_move_alerts(db)
     assert alert.kind == "external_move"
     assert "BUY 50 VRT" in alert.message
+
+
+def test_a_partial_fill_counts_as_own_shares(db) -> None:
+    """An order that ended part-filled: the filled shares are moi's, the rest someone else's."""
+    _snap(db, T0, "VRT", 100, 100.0)
+    _snap(db, T1, "VRT", 150, 100.0)
+    db.execute(
+        """INSERT INTO suggestions (id, created_at, week_end, ticker, action, status, decided_at)
+           VALUES ('s1', ?, ?, 'VRT', 'BUY', 'APPROVED', ?)""",
+        [T0, T0.date(), T0],
+    )
+    db.execute(
+        """INSERT INTO orders (order_id, suggestion_id, created_at, ticker, side, quantity,
+                               status, filled_at, fill_price, filled_qty)
+           VALUES ('o1', 's1', ?, 'VRT', 'BUY', 80, 'expired', ?, 100, 30)""",
+        [T0, T0 + timedelta(hours=1)],
+    )
+    assert detect_external_moves(db) == 1
+    (delta,) = db.execute("SELECT delta_qty FROM external_moves").fetchone()
+    assert delta == 20  # 50 more shares, 30 of them moi's

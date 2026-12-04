@@ -24,6 +24,7 @@ log = get_logger(__name__)
 
 MOVE_THRESHOLD = 0.12  # daily move that warrants an alert
 RESEND_AFTER = timedelta(days=3)  # cool-down before an identical alert repeats
+STANDING = timedelta(days=7)  # a breach that persists is repeated weekly, not daily
 # Alerts that need the owner now and always ring; the rest go out together as notices.
 SOS_KINDS = frozenset({"risk", "stuck_order", "watch_error"})
 
@@ -80,7 +81,12 @@ def whale_filing_alerts(con: duckdb.DuckDBPyConnection, days: int = 3) -> list[A
 
 def data_quality_alerts(con: duckdb.DuckDBPyConnection) -> list[Alert]:
     bad = [t for t in check_freshness(con) if t.state in ("stale", "empty")]
-    alerts = [Alert("data_quality", f"{t.table} is {t.state}", key=t.table) for t in bad]
+    # A source that stays stale is a standing problem: repeated weekly, not every few
+    # days (the daily digest lists stale sources anyway).
+    alerts = [
+        Alert("data_quality", f"{t.table} is {t.state}", key=t.table, resend_after=STANDING)
+        for t in bad
+    ]
     alerts += [
         Alert(
             "data_quality",
@@ -97,7 +103,8 @@ def execution_alerts(con: duckdb.DuckDBPyConnection) -> list[Alert]:
     alerts = [
         Alert(
             "stuck_order",
-            f"order {t} {side} is '{status}' for {age_h:.0f}h — run `moi orders --sync`",
+            f"order {t} {side} is '{status}' for {age_h:.0f}h — run `moi orders --sync`; "
+            f"if TWS has no record of it, `moi orders --resolve {oid}`",
             key=oid,
         )
         for oid, t, side, status, age_h in con.execute(
@@ -120,7 +127,8 @@ def execution_alerts(con: duckdb.DuckDBPyConnection) -> list[Alert]:
                  AND s.decided_at < current_timestamp - INTERVAL 3 DAY
                  AND NOT EXISTS (SELECT 1 FROM orders o
                                  WHERE o.suggestion_id = s.id
-                                   AND o.status NOT IN ('error', 'expired'))"""
+                                   AND o.status NOT IN ('error', 'expired')
+                                   AND NOT coalesce(o.part, FALSE))"""
         ).fetchall()
     ]
     return alerts
@@ -216,9 +224,6 @@ def external_move_alerts(con: duckdb.DuckDBPyConnection, days: int = 3) -> list[
     return out
 
 
-STANDING = timedelta(days=7)  # a breach that persists is repeated weekly, not daily
-
-
 def _breach_key(breach: str, report: RiskReport) -> str:
     """What a breach is about, without the numbers that change every day.
 
@@ -232,6 +237,11 @@ def _breach_key(breach: str, report: RiskReport) -> str:
         return kind + ":" + ",".join(sorted(p.ticker for p in report.positions if p.over_cap))
     if kind == "CONCENTRATION":
         return breach.split(" is ", 1)[0]
+    if kind == "LADDER":
+        # Each step down the ladder is news; the same step repeated is not.
+        return f"{kind}:{report.exposure_cap:.0%}"
+    if kind == "STALE":
+        return kind + ":" + ",".join(sorted(p.ticker for p in report.positions if p.stale))
     return kind
 
 

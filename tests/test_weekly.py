@@ -205,6 +205,7 @@ def test_a_new_report_marks_the_week_ready_and_clears_the_armed_batch(
     _seed(db, smh=[100 + i * 0.5 for i in range(260)], holdings={}, nlv=100_000)
     monkeypatch.setattr(get_settings().ibkr, "readonly", False)
     monkeypatch.setattr(get_settings(), "trading_unlock_key", None)
+    monkeypatch.setattr(get_settings(), "allow_live", False)  # paper: arming needs no key
     weekly.run_weekly(db, with_llm=False)
     db.execute("UPDATE suggestions SET status = 'APPROVED', decided_at = now()")
     assert arm(db) and armed_batch() is not None
@@ -212,3 +213,23 @@ def test_a_new_report_marks_the_week_ready_and_clears_the_armed_batch(
     weekly.run_weekly(db, with_llm=False, require_broker=True)
     assert armed_batch() is None  # last run's approvals were voided with it
     assert db.execute("SELECT count(*) FROM controls WHERE key = ?", [READY_KEY]).fetchone() == (1,)
+
+
+def test_a_locked_out_name_gives_its_slot_to_the_next_in_the_ranking(
+    db: Any, stubs: dict[str, Any]
+) -> None:
+    _seed(db, smh=[100 + i * 0.5 for i in range(260)], holdings={}, nlv=100_000)
+    db.execute(
+        """INSERT INTO suggestions (id, created_at, week_end, ticker, action, thesis, status)
+           VALUES ('s0', ?, ?, 'AAA', 'SELL', '[RISK EXIT — trailing stop: -21%]', 'EXECUTED')""",
+        [NOW - timedelta(days=6), NOW.date()],
+    )
+    db.execute(
+        """INSERT INTO orders (order_id, suggestion_id, created_at, ticker, side, quantity,
+               status, filled_at) VALUES ('o0', 's0', ?, 'AAA', 'SELL', 10, 'filled', ?)""",
+        [NOW - timedelta(days=5), NOW - timedelta(days=5)],
+    )
+    plan = weekly.plan_week(db, top_n=2)
+    # One name per sub-sector here: without the lockout AAA would take the only slot.
+    assert [p.ticker for p in plan.portfolio.positions] == ["BBB"]
+    assert set(plan.target) == {"BBB"}

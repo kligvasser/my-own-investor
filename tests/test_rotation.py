@@ -236,3 +236,34 @@ def test_render_lists_picks(db) -> None:
     targets, _ = core_targets(plan, {}, _report(), policy=_policy(), cfg=CFG)
     text = render_core(plan, targets, CFG)
     assert "| 1 | XLE (XLE)" in text and "invested" in text
+
+
+def test_the_theme_etf_gives_way_before_the_core_under_the_ladder(db) -> None:
+    """The concentrated bet is cut first; the diversified core keeps what it holds."""
+    _seed(db)
+    plan = core_plan(db, CFG, today=TODAY)
+    report = _report(drawdown=-0.12, exposure_cap=0.40)
+    held = {"XLE": 0.20, "XLV": 0.20, "SMH": 0.15}
+    targets, notes = core_targets(plan, held, report, policy=_policy(), cfg=CFG)
+    assert targets["XLE"] == pytest.approx(0.20) and targets["XLV"] == pytest.approx(0.20)
+    assert "SMH" not in targets
+    assert "gives way before the core" in notes["SMH"]
+
+
+def test_core_steps_come_before_the_theme_etf(db) -> None:
+    _seed(db)
+    plan = core_plan(db, CFG, today=TODAY)
+    report = _report(drawdown=-0.12, exposure_cap=0.50)
+    held = {"XLE": 0.20, "XLV": 0.20, "XLP": 0.05, "SMH": 0.15}
+    targets, _ = core_targets(plan, held, report, policy=_policy(), cfg=CFG)
+    # 50% budget: 45% core held, the next core step takes the last 5%, the theme nothing.
+    assert sum(w for t, w in targets.items() if t != "BIL") == pytest.approx(0.50)
+    assert "SMH" not in targets
+
+
+def test_cash_is_parked_only_where_the_core_is_not_heading(db) -> None:
+    """Money the staged picks will take over the next weeks is not parked to be sold again."""
+    _seed(db)
+    plan = core_plan(db, CFG, today=TODAY)
+    targets, _ = core_targets(plan, {"BIL": 0.50}, _report(), policy=_policy(), cfg=CFG)
+    assert targets["BIL"] == pytest.approx(1.0 - 0.60 - CFG.cash_buffer)

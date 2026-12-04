@@ -237,8 +237,9 @@ def core_targets(
         want[ticker], why[ticker] = weight, reason
 
     # 3. Exposure budget: the drawdown ladder's cap, less a cash buffer, less what the
-    #    stock sleeve and outside holdings already use. Over budget, this week's
-    #    increases give way first; holdings are trimmed only if that is not enough.
+    #    stock sleeve and outside holdings already use. It is filled in order of what
+    #    diversifies most: the core picks as held, then their staged adds, and the
+    #    single-theme ETFs last. Under the ladder the concentrated bet goes first.
     laddered = report.exposure_cap < 1.0
     budget = max(0.0, min(report.exposure_cap, 1.0 - cfg.cash_buffer) - stock_total - outside_total)
     limit = (
@@ -247,23 +248,32 @@ def core_targets(
         if laddered
         else f"the {cfg.cash_buffer:.0%} cash buffer"
     )
-    if sum(want.values()) + sum(theme.values()) > budget + 1e-9:
-        kept = {t: min(w, held.get(t, 0.0)) for t, w in want.items()}
-        base = sum(kept.values()) + sum(theme.values())
-        if base > budget:
-            scale = budget / base
-            want = {t: w * scale for t, w in kept.items()}
-            theme = {t: w * scale for t, w in theme.items()}
-            for t in (*want, *theme):
-                if held.get(t, 0.0) > 0:
-                    notes[t] = ("RISK — scaled by " if laddered else "trimmed to keep ") + limit
-        else:
-            adds = {t: want[t] - kept[t] for t in want}
-            share = (budget - base) / sum(adds.values())
+    trimmed = ("RISK — scaled by " if laddered else "trimmed to keep ") + limit
+    kept = {t: min(w, held.get(t, 0.0)) for t, w in want.items()}
+    left = budget
+    if sum(kept.values()) > left + 1e-9:
+        scale = left / sum(kept.values()) if kept else 0.0
+        want = {t: w * scale for t, w in kept.items()}
+        for t in want:
+            if held.get(t, 0.0) > 0:
+                notes[t] = trimmed
+        left = 0.0
+    else:
+        left -= sum(kept.values())
+        adds = {t: want[t] - kept[t] for t in want}
+        if sum(adds.values()) > left + 1e-9:
+            share = left / sum(adds.values())
             for t, add in adds.items():
                 want[t] = kept[t] + add * share
                 if add > 0:
                     why[t] += f" — limited by {limit}"
+        left -= sum(want.values()) - sum(kept.values())
+    if sum(theme.values()) > left + 1e-9:
+        scale = max(0.0, left) / sum(theme.values())
+        theme = {t: w * scale for t, w in theme.items() if w * scale > 1e-4}
+        for t in held:
+            if plan.roles.get(t) == "theme" and held[t] > 0 and t not in forced:
+                notes[t] = trimmed + " (the theme ETF gives way before the core)"
 
     targets: dict[str, float] = dict(theme)
     for ticker, weight in want.items():
@@ -284,9 +294,16 @@ def core_targets(
                 notes[ticker] = f"rotated out: no longer a top-{cfg.top_n} core pick"
 
     # 5. Park idle cash in the T-bill ETF (staged by order size, never below zero, and
-    #    never added to while the system cannot see the account).
+    #    never added to while the system cannot see the account). Idle is measured
+    #    against where the core is heading, not this week's staged step: money that a
+    #    pick will take over the next weeks is not parked only to be sold again.
     if cfg.park_cash and plan.cash_etf:
-        idle = 1.0 - sum(targets.values()) - stock_total - outside_total - cfg.cash_buffer
+        # A pick that may not be added to this week is heading nowhere yet.
+        frozen = set(want) if report.account_blocks else set(blocked or {})
+        dest = {t: want.get(t, 0.0) if t in frozen else w for t, w in full.items()}
+        heading = min(budget, sum(dest.values())) + sum(theme.values())
+        invested = max(sum(targets.values()), heading)
+        idle = 1.0 - invested - stock_total - outside_total - cfg.cash_buffer
         have = held.get(plan.cash_etf, 0.0)
         parked = max(0.0, idle)
         if parked > have + cfg.cash_step:

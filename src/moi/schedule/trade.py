@@ -38,6 +38,7 @@ LAST_ORDER = time(15, 50)
 CLOSE = time(16, 0)
 WRAP_UP_UNTIL = time(20, 0)
 
+COLLECT_OVERDUE = timedelta(hours=30)  # the daily collection runs every morning
 REMIND_WITHIN = timedelta(days=5)  # a report older than this is last week's business
 REFUSALS_KEY = "trade_refusals"  # the latest run's refusals, for the day's summary
 PROBLEM = ("UNKNOWN", "ERROR", "HALTED")

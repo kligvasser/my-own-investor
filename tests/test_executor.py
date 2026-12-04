@@ -462,3 +462,95 @@ def test_execute_refuses_live_account_while_locked(db, fake_ib, monkeypatch, unl
     unlock_trading("open-sesame")
     results = execute_approved(db)
     assert any(r.startswith("SUBMITTED") for r in results)
+
+
+# ---- sells in parts, cash, currency, lapsed and stuck orders ------------------------
+
+
+def _sell(db, sid):
+    db.execute("UPDATE suggestions SET action = 'SELL', target_weight = 0 WHERE id = ?", [sid])
+
+
+def test_a_sell_over_the_order_cap_goes_out_in_parts(db) -> None:
+    """A risk exit must not be refused for its size: it is sent a cap-sized part at a time."""
+    sid = _seed(db)
+    _sell(db, sid)
+    plan = _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=200.0)  # $20k
+    assert plan.partial and plan.quantity == 80  # $8k cap at $100
+
+
+def test_a_sell_that_fits_is_not_a_part(db) -> None:
+    sid = _seed(db)
+    _sell(db, sid)
+    plan = _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=30.0)
+    assert not plan.partial and plan.quantity == 30
+
+
+def test_a_sell_waits_for_tomorrow_once_the_day_is_spent(db) -> None:
+    sid = _seed(db)
+    _sell(db, sid)
+    with pytest.raises(SafetyError, match="continues tomorrow"):
+        _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=200.0, spent_today=30_000)
+    plan = _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=200.0, spent_today=27_000)
+    assert plan.partial and plan.quantity == 30  # the $3k left today
+
+
+def test_buys_sent_but_unfilled_hold_their_cash(db) -> None:
+    from moi.execute.executor import pending_buys
+
+    db.execute(
+        """INSERT INTO orders (order_id, suggestion_id, created_at, ticker, side, quantity,
+           est_value, status) VALUES
+           ('b1', 's1', now(), 'X', 'BUY', 1, 1000, 'submitted'),
+           ('b2', 's2', now(), 'Y', 'BUY', 1, 500, 'filled'),
+           ('s3', 's3', now(), 'Z', 'SELL', 1, 9000, 'submitted')"""
+    )
+    assert pending_buys(db) == pytest.approx(1000 * 1.01)
+
+
+def test_an_account_not_in_usd_is_refused(db, fake_ib, monkeypatch) -> None:
+    sid = _seed(db, status="PENDING")
+    assert decide(db, sid, "APPROVED")
+    monkeypatch.setattr(
+        fake_ib["ib"],
+        "accountSummary",
+        lambda account="": [
+            SimpleNamespace(tag="NetLiquidation", value=str(NET_LIQ), currency="EUR"),
+            SimpleNamespace(tag="TotalCashValue", value=str(NET_LIQ), currency="EUR"),
+        ],
+    )
+    with pytest.raises(SafetyError, match="not USD"):
+        execute_approved(db)
+    assert fake_ib["ib"].placed == []
+
+
+def test_a_day_order_cancelled_at_the_close_lapsed_one_cancelled_by_hand_did_not() -> None:
+    from moi.execute.executor import _lapsed
+
+    close = datetime(2026, 12, 3, 22, 0)
+    sent = close - timedelta(hours=5)
+
+    def trade(at):
+        return SimpleNamespace(log=[SimpleNamespace(status="Cancelled", time=at)])
+
+    assert _lapsed("Cancelled", trade(close + timedelta(seconds=5)), sent, close)
+    assert not _lapsed("Cancelled", trade(close - timedelta(hours=2)), sent, close)
+    assert _lapsed("Cancelled", SimpleNamespace(log=[]), sent, close)  # no log: the close
+    assert not _lapsed("ApiCancelled", trade(close), sent, close)
+    assert not _lapsed("Cancelled", trade(close), close + timedelta(hours=1), close)
+
+
+def test_an_order_the_broker_never_saw_can_be_resolved_by_hand(db) -> None:
+    from moi.execute.executor import resolve_order
+
+    db.execute(
+        """INSERT INTO orders (order_id, suggestion_id, created_at, ticker, side, quantity,
+           est_value, status) VALUES ('o9', 's9', now(), 'X', 'BUY', 1, 100, 'unknown')"""
+    )
+    with pytest.raises(SafetyError, match="cancelled' or 'filled"):
+        resolve_order(db, "o9", "gone")
+    assert "marked cancelled" in resolve_order(db, "o9", "cancelled")
+    with pytest.raises(SafetyError, match="already cancelled"):
+        resolve_order(db, "o9", "filled")
+    with pytest.raises(SafetyError, match="no order"):
+        resolve_order(db, "nope", "filled")

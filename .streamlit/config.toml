@@ -1,0 +1,6 @@
+# Read by `moi dashboard` (it runs from the repository root).
+[client]
+toolbarMode = "minimal"  # no deploy button or developer menu
+
+[browser]
+gatherUsageStats = false

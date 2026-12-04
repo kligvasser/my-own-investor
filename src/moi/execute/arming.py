@@ -67,6 +67,11 @@ def arm(con: duckdb.DuckDBPyConnection, key: str | None = None) -> Armed:
     there is nothing to arm.
     """
     s = get_settings()
+    if s.allow_live and not s.trading_unlock_key:
+        raise SafetyError(
+            "live trading is allowed but MOI_TRADING_UNLOCK_KEY is not set — set it in .env "
+            "so that arming a live account needs a secret"
+        )
     if s.trading_unlock_key and not (
         key and hmac.compare_digest(key.strip(), s.trading_unlock_key)
     ):

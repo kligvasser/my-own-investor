@@ -386,6 +386,19 @@ account-level risk control. The ranking still proposes; these layers decide.
 - [x] **Telegram**: SOS, notices and confirmations by level; job-failure alerts with
   recovery; daily digest with a weekly review; report-ready summary; an outbox that
   retries undelivered messages. Tests 266 → 291.
+- [x] **Second review pass (three reviewers plus a check against the real plan):**
+  sells over the order cap go out in parts; unfilled buys hold their cash across the
+  hourly runs; part-fills and cancels at the close re-priced, cancels by hand respected
+  (from the broker's log); stuck orders resolvable by hand; USD-only rail; live arming
+  needs a key; a report with no actions still voids old approvals. Rules: stale prices
+  read as unknown (hold, no stop) instead of a closed gate; dropped universe stocks keep
+  their stop; only stop exits lock a name out; locked and stopped names give up their
+  ranking slot; stocks first in a theme's room, theme ETF last under the ladder; T-bills
+  parked only where the core is not heading; unmanaged holdings shown, kept in the
+  shadow book, and named when they break a cap. Ops: missed-week SOS, re-announce,
+  collection heartbeat, busy-database counting, two-day threshold for flaky sources,
+  log rotation, dashboard restart throttle; Telegram refusals fall back to plain text
+  and never block the outbox; account numbers and amounts masked. Tests 291 → 322.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has

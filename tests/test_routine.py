@@ -156,6 +156,16 @@ def test_arming_is_refused_while_order_placement_is_off(
     assert armed_batch() is None
 
 
+def test_a_live_account_cannot_be_armed_without_an_unlock_key(
+    db: Any, live: _FakeIB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _suggest(db, "AAA")
+    monkeypatch.setattr(get_settings(), "trading_unlock_key", None)
+    with pytest.raises(SafetyError, match="UNLOCK_KEY"):
+        arm(db, None)
+    assert armed_batch() is None
+
+
 def test_armed_batch_holds_what_was_approved_and_lapses(db: Any, live: _FakeIB) -> None:
     a, b = _suggest(db, "AAA"), _suggest(db, "BBB")
     _suggest(db, "CCC", status="PENDING")
@@ -507,8 +517,12 @@ class _Unclosable:
         return None
 
 
-def _sit(env: dict[str, Any]) -> str:
-    return sitting.run_sitting(env["connect"], wait_minutes=0, poll_seconds=0)
+SITTING_DAY = datetime(2026, 11, 29, 10, 0)  # a Sunday morning
+LAST_RUN = datetime(2026, 11, 30, sitting.LAST_HOUR, 0)  # the Monday afternoon after
+
+
+def _sit(env: dict[str, Any], now: datetime = SITTING_DAY) -> str:
+    return sitting.run_sitting(env["connect"], wait_minutes=0, poll_seconds=0, now=now)
 
 
 def test_sitting_waits_for_the_login_and_says_so_once(
@@ -539,9 +553,31 @@ def test_sitting_retries_when_the_account_could_not_be_read(
     sitting_env["reachable"] = True
     sitting_env["blind"] = True
     assert _sit(sitting_env) == "waiting"
-    assert sent == []
+    assert _sit(sitting_env) == "waiting"
+    assert len(sent) == 1 and "could not be read" in sent[0]  # said once, not hourly
     sitting_env["blind"] = False
     assert _sit(sitting_env) == "ready"
+
+
+def test_a_week_without_a_report_ends_with_an_sos(
+    sitting_env: dict[str, Any], sent: list[str]
+) -> None:
+    assert _sit(sitting_env, now=LAST_RUN - timedelta(hours=1)) == "waiting"
+    assert not any("Not built" in m for m in sent)
+    assert _sit(sitting_env, now=LAST_RUN) == "waiting"
+    assert _sit(sitting_env, now=LAST_RUN) == "waiting"
+    assert sum("Not built this week" in m for m in sent) == 1
+
+
+def test_a_report_built_but_never_announced_is_announced_next_run(
+    sitting_env: dict[str, Any], db: Any, sent: list[str]
+) -> None:
+    _suggest(db, "T9", status="PENDING")
+    sitting.mark(db, sitting.READY_KEY)  # the run died before it could tell anyone
+    assert _sit(sitting_env) == "done"
+    assert len(sent) == 1 and "Weekly report ready" in sent[0]
+    assert _sit(sitting_env) == "done"
+    assert len(sent) == 1
 
 
 def test_last_weeks_report_does_not_count_as_this_weeks(
@@ -575,6 +611,7 @@ def test_job_plists_cover_the_routine() -> None:
     assert "weekly --auto" in jobs["com.moi.weekly"]["ProgramArguments"][-1]
 
     assert jobs["com.moi.dashboard"]["KeepAlive"] is True
+    assert jobs["com.moi.dashboard"]["ThrottleInterval"] == 60  # no tight crash loop
     assert "dashboard --headless" in jobs["com.moi.dashboard"]["ProgramArguments"][-1]
 
 
@@ -612,3 +649,13 @@ def test_reload_waits_for_the_old_job_to_go_and_retries(monkeypatch: pytest.Monk
     state["bootstrap_failures"] = 99
     with pytest.raises(RuntimeError, match="could not load"):
         launchd._reload("com.moi.dashboard", Path("/tmp/x.plist"), attempts=3, pause=0)
+
+
+def test_job_logs_are_rotated_when_they_grow(tmp_path: Path) -> None:
+    big = tmp_path / "trade.log"
+    big.write_bytes(b"x" * (launchd.LOG_MAX_BYTES + 1))
+    small = tmp_path / "collect.log"
+    small.write_text("ok\n")
+    launchd.rotate_logs(tmp_path)
+    assert not big.exists() and (tmp_path / "trade.log.1").exists()
+    assert small.read_text() == "ok\n"

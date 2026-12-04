@@ -23,10 +23,14 @@ class _Bot:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.down = False
+        self.reject_html = False  # refuse HTML markup, as Telegram does for a bad tag
+        self.reject_all = False
 
     def __call__(self, method: str, *, data: dict[str, Any], files: Any = None) -> None:
         if self.down:
             raise RuntimeError(f"Telegram {method} failed: ConnectError")
+        if self.reject_all or (self.reject_html and data.get("parse_mode") == "HTML"):
+            raise telegram.Rejected(f"Telegram {method} failed: HTTP 400 can't parse entities")
         self.calls.append((method, dict(data)))
 
     @property
@@ -94,8 +98,50 @@ def test_api_keys_in_error_text_do_not_leave_the_machine(bot: _Bot) -> None:
     )
     sent = bot.texts[0]
     assert "abc123" not in sent and "AAAA-bbbb" not in sent
-    assert "https://api.example.org/series?<redacted>" in sent
+    assert "https://api.example.org/series?[redacted]" in sent
     assert "abc123" not in notify.ALERT_LOG.read_text()
+
+
+def test_redaction_keeps_html_valid_and_covers_relative_urls(bot: _Bot) -> None:
+    notify.send("<b>macro</b>: GET /v1/series?id=CPI&amp;token=s3cret failed", html=True)
+    sent = bot.texts[0]
+    assert "s3cret" not in sent and "token=[redacted]" in sent
+    assert "<redacted>" not in sent  # an unknown tag would make Telegram refuse the message
+
+
+def test_account_numbers_and_amounts_stay_off_the_phone(bot: _Bot) -> None:
+    notify.send("order on U1234567 for $12,345.67 placed")
+    assert bot.texts[0] == "order on [account] for $… placed"
+    assert "U1234567" in notify.ALERT_LOG.read_text()  # the local log keeps the detail
+
+
+def test_amounts_reach_the_phone_when_asked(bot: _Bot, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(get_settings(), "notify_amounts", True)
+    notify.send("filled for $1,250")
+    assert bot.texts[0] == "filled for $1,250"
+
+
+def test_rejected_html_goes_again_as_plain_text(bot: _Bot) -> None:
+    bot.reject_html = True
+    assert notify.send("<b>Risk</b>: 2% &amp; rising", html=True) is True
+    assert bot.texts == ["Risk: 2% & rising"]
+    assert "parse_mode" not in bot.calls[0][1]
+
+
+def test_a_message_telegram_refuses_is_dropped_not_queued(bot: _Bot) -> None:
+    bot.reject_all = True
+    assert notify.send("unsendable") is False
+    assert not notify.OUTBOX.exists()
+
+
+def test_a_refused_message_does_not_block_the_outbox(bot: _Bot) -> None:
+    bot.down = True
+    notify.send("first")
+    notify.send("second")
+    bot.down = False
+    bot.reject_all = True
+    assert notify.flush_outbox() == 0
+    assert not notify.OUTBOX.exists()  # dropped, instead of retried forever
 
 
 def test_html_messages_are_logged_as_plain_text(bot: _Bot) -> None:
@@ -199,6 +245,55 @@ def test_watched_reports_a_crash_and_lets_a_busy_database_pass(bot: _Bot) -> Non
     assert bot.texts[1].startswith("✅ moi job recovered")
 
 
+def test_a_flaky_source_alerts_only_when_it_fails_twice_in_a_row(bot: _Bot) -> None:
+    broken = {"collect.news": (True, "timeout")}
+    healthy = {"collect.news": (False, "ok")}
+    health.report_many(broken, threshold=2)
+    assert bot.calls == [] and health.failing() == {}
+    health.report_many(healthy, threshold=2)  # a one-day blip recovers silently
+    assert bot.calls == []
+    health.report_many(broken, threshold=2)
+    health.report_many(broken, threshold=2)
+    assert len(bot.texts) == 1 and "2 runs in a row" in bot.texts[0]
+    assert set(health.failing()) == {"collect.news"}
+
+
+def test_a_database_held_for_runs_in_a_row_is_reported(bot: _Bot) -> None:
+    import duckdb
+
+    def busy_run() -> None:
+        with (
+            pytest.raises(duckdb.IOException),
+            health.watched("trading job", ignore=(duckdb.IOException,), busy_threshold=3),
+        ):
+            raise duckdb.IOException("locked")
+
+    busy_run()
+    busy_run()
+    assert bot.calls == []
+    busy_run()
+    assert len(bot.texts) == 1 and "database busy" in bot.texts[0]
+    with health.watched("trading job", ignore=(duckdb.IOException,), busy_threshold=3):
+        pass
+    assert len(bot.texts) == 2 and bot.texts[1].startswith("✅ moi job recovered")
+
+
+def test_a_job_that_stops_running_is_noticed(bot: _Bot) -> None:
+    now = datetime(2026, 12, 4, 12, 0)
+    limits = {"collect": timedelta(hours=30)}
+    health.check_overdue(limits, now)  # never ran here: not judged
+    assert bot.calls == []
+    health.beat("collect", now - timedelta(hours=10))
+    health.check_overdue(limits, now)
+    assert bot.calls == []
+    health.check_overdue(limits, now + timedelta(days=1))
+    health.check_overdue(limits, now + timedelta(days=1, hours=1))
+    assert len(bot.texts) == 1 and "collect (not running)" in bot.texts[0]
+    health.beat("collect", now + timedelta(days=1, hours=2))
+    health.check_overdue(limits, now + timedelta(days=1, hours=2))
+    assert len(bot.texts) == 2 and bot.texts[1].startswith("✅ moi job recovered")
+
+
 def test_a_healthy_job_says_nothing(bot: _Bot) -> None:
     health.report("collect", failed=False)
     assert bot.calls == [] and not health.STATE_FILE.exists()
@@ -294,12 +389,13 @@ def test_the_day_before_the_sitting_carries_the_week_in_review(db: Any, account:
 
 
 def test_one_digest_a_day(db: Any, account: datetime, bot: _Bot) -> None:
-    assert digest.send_daily(db, account) is True
-    assert digest.send_daily(db, account + timedelta(hours=3)) is False
+    morning = account.replace(hour=7, minute=0)  # the same day for the next few hours
+    assert digest.send_daily(db, morning) is True
+    assert digest.send_daily(db, morning + timedelta(hours=3)) is False
     assert len(bot.calls) == 1
     assert bot.calls[0][1]["disable_notification"] is True  # a morning digest does not ring
-    assert digest.send_daily(db, account + timedelta(days=1)) is True
-    assert digest.send_daily(db, account + timedelta(days=1), force=True) is True
+    assert digest.send_daily(db, morning + timedelta(days=1)) is True
+    assert digest.send_daily(db, morning + timedelta(days=1), force=True) is True
     assert len(bot.calls) == 3
 
 

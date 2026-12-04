@@ -37,7 +37,7 @@ def _sidebar() -> None:
 
     if kill_on:
         st.sidebar.error("KILL SWITCH ON — trading blocked")
-    if st.sidebar.button("Kill switch " + ("OFF" if kill_on else "ON")):
+    if st.sidebar.button("Turn kill switch " + ("off" if kill_on else "on")):
         # The file sentinel always works; the DB flag follows when unlocked.
         set_kill_file(not kill_on)
         if db_readable:

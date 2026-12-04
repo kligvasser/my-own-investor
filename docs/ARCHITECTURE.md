@@ -29,8 +29,9 @@ ranking ──► risk rules ──► White Swan gate ──► diversified cor
 
 1. **Ranking** (`ml/`). A zero-parameter composite (52-week-high proximity, 26/52-week
    momentum, size tilt) ranks the stock universe and proposes a sleeve.
-2. **Risk rules** (`risk/`, `config/risk.yaml`). `assess` reads the account and
-   `apply_policy` clamps the proposal. See the table below.
+2. **Risk rules** (`risk/`, `config/risk.yaml`). `assess` reads the account first, so
+   names the rules are selling or have locked out never take a slot in the ranking;
+   `apply_policy` then clamps the proposal. See the table below.
 3. **White Swan** (`swan/`, `config/swan.yaml`). In `binding` mode, a category whose
    score stayed negative for two weekly readings blocks *adding* to its tickers. In
    `shadow` mode it is only logged and shown.
@@ -60,7 +61,9 @@ sittings everything runs on its own; the owner logs in to TWS, reviews, approves
 **The report waits for the broker** (`schedule/sitting.py`). Every order is sized
 against the live account, so a report built with TWS logged out would queue nothing.
 The job says once that it is waiting, polls, builds the report when the account can be
-read, then notifies and opens the approval page.
+read, then notifies and opens the approval page. A report built but never announced is
+announced by the next run. If the last run of the week (Monday afternoon) still finds
+no report, it raises an SOS: no report means no orders that week.
 
 **Arming** (`execute/arming.py`) is how orders go out unattended. It freezes the list of
 approved suggestion ids, signs it with the unlock key, and lapses after `arm_days`. The
@@ -71,12 +74,20 @@ the owner arms again; a new weekly report clears the list.
 
 - *Open* (09:35 to 15:50 ET): reconcile earlier orders, then send what is left of the
   armed batch. A buy waiting for cash from a sell goes out an hour later.
-- *After the close*: orders last one day. One that lapsed unfilled goes back on the
-  list and is re-priced from the new close at the next open. One summary is sent.
-- *Closed*: nothing.
+- *After the close*: orders last one day. One that lapsed unfilled (or part-filled)
+  goes back on the list and the rest is re-priced from the new close at the next open.
+  One summary is sent.
+- *Closed*: nothing, except caretaking: it retries undelivered messages, rotates the
+  job logs, and notices a daily collection that stopped running.
 
-An order cancelled by hand in TWS during its session stays cancelled. To stop an armed
-order, revoke it on the approval page, disarm, or use the kill switch.
+A sell larger than the per-order cap goes out in cap-sized parts, one per hourly run,
+until the position reaches its target; a buy that large is refused. Cash for buys sent
+but not filled yet counts as spent.
+
+An order cancelled by hand in TWS during its session stays cancelled: the broker's log
+says when the cancel happened, and only a cancel at the close counts as lapsed. To stop
+an armed order, revoke it on the approval page, disarm, or use the kill switch. An
+order TWS has no record of is settled with `moi orders --resolve ORDER_ID`.
 
 ## The rules
 
@@ -86,14 +97,27 @@ order, revoke it on the approval page, disarm, or use the kill switch.
 | Cluster cap | 30%, look-through | A theme counts whether it is held as stocks or as an ETF (a broad ETF counts in part). |
 | Stock sleeve cap | 30% | All single stocks together. |
 | Position cap | 5% | One stock. |
-| Trailing stop | 20% from the high since entry | Forces an exit; the name cannot be re-bought for 28 days. |
-| Trend gate | 50 and 200-day averages, 2% band, 5 confirming days | Says when re-entry into a theme is allowed: one third above the fast average, the rest above the slow one. Closed until prices open it. Never adds to a loser. |
+| Trailing stop | 20% from the high since entry | Forces an exit; a name a stop sold cannot be re-bought for 28 days. Other sales (rotation, trims, sales by hand) lock nothing. |
+| Trend gate | 50 and 200-day averages, 2% band, 5 confirming days | Says when re-entry into a theme is allowed: one third above the fast average, the rest above the slow one. Closed until prices open it; a closed gate exits the stock sleeve. Never adds to a loser. |
+| Stale prices | no close in 7 days | A stale theme proxy reads as *unknown*, not closed: the sleeve is held, no buys and no exits. A holding with stale prices gets no stop. Both are reported. |
 | Blind account | snapshot older than 3 days | Reported as blind, never as empty. Nothing is queued. |
 | Core rotation | top 5 of 17 ETFs, 3/6/12-month momentum | A pick must be above its 10-month average, else the slot holds T-bills. Entries are staged 5% a week. A 3% cash buffer is always kept. |
 
 Everything is sized against the whole account. Holdings the system does not manage
 (a benchmark ETF, a stock outside the universe) still use up cluster room, exposure
-under the ladder, and cash.
+under the ladder, and cash; they are listed in the risk summary and kept in the shadow
+book. When they alone break a cap, the breach says to reduce them by hand. A stock
+dropped from the universe is still managed until it is sold: it keeps its stop.
+
+Inside a theme's 30%, stocks have the first claim; a theme ETF gets what is left. Under
+the drawdown ladder the exposure budget is filled core first (as held, then this week's
+staged adds) and the theme ETF last, so the concentrated bet is cut before the
+diversified one. T-bills park only money the core is not heading for, so a staged entry
+does not buy T-bills one week to sell them the next.
+
+The drawdown is measured from `policy_start` in `config/risk.yaml` (the day these rules
+were adopted), not from the account's all-time high: losses taken before the rules
+existed do not hold the ladder on forever. Moving that date resets the ladder.
 
 The ladder is a brake, not a guarantee: a gap down can overshoot the limit.
 `moi backtest policy` replays these rules on ETF history and shows what each one costs
@@ -139,7 +163,10 @@ proof.
 - **Attribution.** The account's return is split into market, category choice, stock
   selection and the rest.
 - **Shadow book.** What the account would have returned had every weekly target been
-  followed exactly.
+  followed exactly, with the unmanaged holdings left as they were.
+
+Only exits that forecast something are claimed: a trailing stop and a closed trend
+gate. An exit forced by the ladder or a blind account says nothing about the stock.
 
 ## Safety
 
@@ -153,8 +180,10 @@ in code and covered by tests:
 - Ticker whitelist: active universe stocks and ETFs marked tradable.
 - No shorting (sells capped at held quantity) and no margin (a buy must be covered by
   cash).
-- Per-order and per-day dollar caps. An order whose fate is unknown keeps consuming the
-  daily budget until reconciled.
+- Per-order and per-day dollar caps. A sell over the order cap is split into parts; a
+  buy over it is refused. An order whose fate is unknown keeps consuming the daily
+  budget until reconciled.
+- The account must report in USD; moi does not guess exchange rates.
 - Orders are sized from live broker state at execution time. Prices older than 7 days
   size nothing.
 - Paper sessions only unless `allow_live` is set. A live batch needs the owner's
@@ -162,7 +191,8 @@ in code and covered by tests:
   advance by arming the reviewed batch with the unlock key. Paper is read from the
   broker session, not from a setting, and every order names its account.
 - Arming bypasses only those interactive steps. Every other check here applies to each
-  unattended order, and arming is refused while `ibkr.readonly` is on.
+  unattended order. Arming is refused while `ibkr.readonly` is on, and on a live account
+  without an unlock key.
 - Kill switch backed by a file, so it works while the database is locked.
 
 Untrusted text (headlines, social posts, filings) is treated as data everywhere: it is
@@ -183,9 +213,12 @@ done, routine.
   stuck orders and broken checks are SOS; the rest go out together as notices. Each is
   sent once per cool-down.
 - **Job health** (`schedule/health.py`). Every scheduled run reports its outcome. A job
-  or a data source that starts failing raises one SOS, stays quiet while it keeps
-  failing, and sends one message when it works again. The state is a file, so it works
-  when the database is the thing that broke.
+  that starts failing raises one SOS, stays quiet while it keeps failing, and sends one
+  message when it works again. A data source alerts after two bad days in a row, so a
+  one-day blip says nothing. A job that keeps finding the database held by something
+  else is reported after a few runs. The daily collection leaves a heartbeat, and the
+  hourly trading job raises an SOS when it is more than 30 hours old. The state is a
+  file, so it works when the database is the thing that broke.
 - **Digests** (`report/digest.py`). One daily message after the collection, with a
   review of the week on the day before the sitting, and a summary when the weekly
   report is ready. A digest is recorded before it is sent, so there is never a second
@@ -193,9 +226,12 @@ done, routine.
 - **Outbox.** A Telegram message that could not be delivered is kept and sent by the
   next hourly run, marked as delayed, for up to three days.
 
-Messages built from data are escaped, URL query strings and bot tokens are stripped
-from every message before it leaves, and Telegram errors never carry the request URL.
-The bot is outgoing only.
+Messages built from data are escaped. URL query strings, key and token parameters and
+bot tokens are stripped from every message; account numbers, and dollar amounts unless
+`notify_amounts` is on, are masked before a message goes to Telegram (the local log
+keeps them). A message Telegram refuses (bad markup) is sent again as plain text, and
+dropped if that is refused too, so it never blocks the outbox. Telegram errors never
+carry the request URL. The bot is outgoing only.
 
 ## Data
 

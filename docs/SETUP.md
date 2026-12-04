@@ -157,11 +157,13 @@ This installs four user agents in `~/Library/LaunchAgents`:
 | `com.moi.trade` | every hour at :40 | `data/trade.log` |
 | `com.moi.dashboard` | always running, `http://127.0.0.1:8501` | `data/dashboard.log` |
 
-`weekly_day`, `arm_days` and `dashboard_port` are in `config/settings.yaml`.
+`weekly_day`, `arm_days` and `dashboard_port` are in `config/settings.yaml`. Job logs
+over 5 MB are moved to `<name>.log.1`.
 
 Your week:
 
-1. On the sitting day, log in to TWS. If you forget, a notification asks once.
+1. On the sitting day, log in to TWS. If you forget, a notification asks once, and an
+   SOS on Monday afternoon says the week went without a report.
 2. When the report is ready a notification arrives and the approval page opens.
    Approve (one by one, or **Approve all**), then **Arm** with your unlock key.
 3. Nothing else. Orders go out after the next US open, are retried daily until the
@@ -180,6 +182,12 @@ One-time setup for unattended orders:
 
 Stopping things: **Revoke** on the approval page removes one order, `moi disarm`
 withdraws the batch, `moi kill on` blocks everything, `moi schedule remove` uninstalls.
+
+A sell larger than `max_order_usd` goes out in parts, one per hour, until it is done.
+An order stuck as `submitted` or `unknown` for a day raises an SOS. Run
+`moi orders --sync` with TWS up; if TWS has no record of it, check the account and
+settle it with `moi orders --resolve ORDER_ID --as cancelled` (or `--as filled`).
+`moi orders` lists the ids.
 
 Notifications always go to `data/alerts.log` and a desktop banner; Telegram is added
 when its token is set.
@@ -211,7 +219,8 @@ left out unless this is true), `notify_attach_report` (also upload the weekly HT
 report).
 
 A failing job alerts once, stays quiet while it keeps failing, and says when it works
-again. A message that could not be delivered is kept in `data/outbox.jsonl` and sent by
+again; a data source alerts after two bad days in a row. Account numbers are masked in
+Telegram messages, and dollar amounts too unless `notify_amounts` is on. A message that could not be delivered is kept in `data/outbox.jsonl` and sent by
 the next hourly run, marked as delayed. The bot only sends: it reads no messages and
 takes no commands. Bot chats are not end-to-end encrypted, which is why amounts and the
 full report are off by default.

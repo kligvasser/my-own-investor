@@ -23,6 +23,10 @@ TIMEOUT = 15.0
 _transport = httpx.post  # the one place a request leaves; tests replace it
 
 
+class Rejected(RuntimeError):
+    """Telegram refused this message (bad request, bad markup). Sending it again won't help."""
+
+
 def configured() -> bool:
     s = get_settings()
     return bool(s.telegram_bot_token and s.telegram_chat_id)
@@ -44,7 +48,12 @@ def _post(method: str, *, data: dict[str, Any], files: dict[str, Any] | None = N
         detail = ""
         with contextlib.suppress(ValueError):
             detail = str(resp.json().get("description", ""))[:120]
-        raise RuntimeError(f"Telegram {method} failed: HTTP {resp.status_code} {detail}".rstrip())
+        message = f"Telegram {method} failed: HTTP {resp.status_code} {detail}".rstrip()
+        # 4xx is about the message itself (except 429, too many requests): retrying the
+        # same text fails the same way. 5xx and 429 are worth another try later.
+        if 400 <= resp.status_code < 500 and resp.status_code != 429:
+            raise Rejected(message)
+        raise RuntimeError(message)
 
 
 def clip_lines(text: str, limit: int = MAX_TEXT) -> str:

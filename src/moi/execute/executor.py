@@ -7,10 +7,13 @@ Hard rails, enforced in code and tested in tests/test_executor.py:
        order for that ticker may still be working.
     2. Ticker must be an active universe stock or an explicitly tradable ETF (whitelist).
     3. No shorting: sells are capped at the currently held quantity.
-       No margin: buys are capped at the cash actually in the account — sells in the
-       same batch do not count until they have filled.
+       No margin: buys are capped at the cash actually in the account, less buys sent
+       earlier that have not filled yet — sells in the same batch do not count until
+       they have filled. Sizing refuses an account not reported in USD.
     4. Per-order and per-day dollar caps from settings (day = journaled non-error orders,
-       including 'unknown' outcomes, plus the current batch).
+       including 'unknown' outcomes, plus the current batch). A buy over a cap is
+       refused. A sell over a cap goes out in cap-sized parts, one per run, so a risk
+       exit is never blocked by its own size.
     5. Kill switch blocks everything — a DB flag OR the data/KILL file sentinel
        (the file works even while another process holds the DB write lock).
     6. Only paper sessions (every managed account DU...) unless settings.allow_live is
@@ -32,6 +35,7 @@ the suggestion blocked until ``sync_fills`` resolves the true broker state.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
@@ -140,6 +144,7 @@ class PlannedOrder:
     quantity: int
     limit_price: float
     est_value: float
+    partial: bool = False  # one cap-sized part of a larger sell: the rest follows later
 
 
 def plan_order(
@@ -151,12 +156,15 @@ def plan_order(
     target_weight: float,
     net_liquidation: float,
     held_quantity: float,
+    spent_today: float | None = None,
 ) -> PlannedOrder:
     """Validate a single approved suggestion against every rail and size the order.
 
     ``net_liquidation`` is the whole account's net liquidation value;
     the current weight is derived live from ``held_quantity`` — stored suggestion
-    weights are display-only and never size an order.
+    weights are display-only and never size an order. ``spent_today`` is what today's
+    orders (and the batch so far) already used of the daily cap; read from the journal
+    when not given.
     """
     settings = get_settings()
 
@@ -177,10 +185,13 @@ def plan_order(
             f"(max {MAX_APPROVAL_AGE_DAYS}) — re-approve a fresh suggestion"
         )
 
+    # A stock taken out of the universe can still be sold (that is how it leaves the
+    # book), never bought.
+    selling = action in ("SELL", "TRIM")
     whitelisted = con.execute(
-        "SELECT 1 FROM universe WHERE ticker = ? AND active "
-        "AND (NOT is_benchmark OR coalesce(tradable_etf, FALSE))",
-        [ticker],
+        "SELECT 1 FROM universe WHERE ticker = ? AND (active OR ?) "
+        "AND (NOT is_benchmark OR (coalesce(tradable_etf, FALSE) AND active))",
+        [ticker, selling],
     ).fetchone()
     if not whitelisted:
         raise SafetyError(f"{ticker} is not in the tradable universe whitelist")
@@ -232,16 +243,28 @@ def plan_order(
         quantity = min(quantity, math.floor(held_quantity))  # never below zero position
 
     limit = price * (1 + SLIPPAGE_GUARD) if side == "BUY" else price * (1 - SLIPPAGE_GUARD)
+    spent = journaled_today(con) if spent_today is None else spent_today
+    room_today = settings.max_daily_usd - spent
+    partial = False
+    if side == "SELL":
+        # A sell is never refused for its size: it goes in parts, each within both caps.
+        fits = math.floor(min(settings.max_order_usd, room_today) / price)
+        if fits < 1:
+            raise SafetyError(
+                f"{ticker}: today's orders reached max_daily_usd "
+                f"${settings.max_daily_usd:,.0f} — the sell continues tomorrow"
+            )
+        if fits < quantity:
+            quantity, partial = fits, True
     est_value = quantity * price
-    if est_value > settings.max_order_usd:
+    if side == "BUY" and est_value > settings.max_order_usd:
         raise SafetyError(
             f"{ticker}: order ${est_value:,.0f} exceeds max_order_usd "
             f"${settings.max_order_usd:,.0f}"
         )
-
-    if journaled_today(con) + est_value > settings.max_daily_usd:
+    if side == "BUY" and est_value > room_today:
         raise SafetyError(
-            f"daily total ${journaled_today(con) + est_value:,.0f} would exceed "
+            f"daily total ${spent + est_value:,.0f} would exceed "
             f"max_daily_usd ${settings.max_daily_usd:,.0f}"
         )
 
@@ -252,6 +275,7 @@ def plan_order(
         quantity=quantity,
         limit_price=round(limit, 2),
         est_value=est_value,
+        partial=partial,
     )
 
 
@@ -291,8 +315,8 @@ def journal_order(
     order_id = new_run_id()
     con.execute(
         """INSERT INTO orders (order_id, suggestion_id, created_at, account, ticker, side,
-                               quantity, limit_price, est_value, status, detail)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                               quantity, limit_price, est_value, status, detail, part)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
             order_id,
             plan.suggestion_id,
@@ -305,6 +329,7 @@ def journal_order(
             plan.est_value,
             status,
             detail,
+            plan.partial,
         ],
     )
     return order_id
@@ -332,7 +357,7 @@ def sync_fills(
     from moi.ingest.ibkr import ib_connection
 
     open_rows = con.execute(
-        """SELECT order_id, perm_id, ib_order_id, ticker, created_at, suggestion_id
+        """SELECT order_id, perm_id, ib_order_id, ticker, created_at, suggestion_id, quantity
            FROM orders WHERE status IN ('submitted', 'unknown')"""
     ).fetchall()
     if not open_rows:
@@ -350,13 +375,18 @@ def sync_fills(
         by_perm = {t.order.permId: t for t in trades if t.order.permId}
         by_order_id = {t.order.orderId: t for t in trades if t.order.orderId}
 
-        for order_id, perm_id, ib_order_id, ticker, created_at, suggestion_id in open_rows:
+        for order_id, perm_id, ib_order_id, ticker, created_at, suggestion_id, qty in open_rows:
             trade = by_perm.get(perm_id) if perm_id else None
             if trade is None and ib_order_id:
-                trade = by_order_id.get(ib_order_id)
+                # Order ids are per client session and repeat across sessions: accept a
+                # match only for the same symbol.
+                candidate = by_order_id.get(ib_order_id)
+                contract = getattr(candidate, "contract", None)
+                if candidate is not None and getattr(contract, "symbol", ticker) == ticker:
+                    trade = candidate
             if trade is None:
                 age_h = (datetime.now() - created_at).total_seconds() / 3600
-                stuck = " — STUCK, investigate in TWS" if age_h > 24 else ""
+                stuck = " — STUCK: check TWS, then `moi orders --resolve` it" if age_h > 24 else ""
                 results.append(
                     f"{ticker}: no broker state found (perm_id={perm_id}, age {age_h:.0f}h){stuck}"
                 )
@@ -367,46 +397,107 @@ def sync_fills(
                     [trade.order.permId, order_id],
                 )
             st = trade.orderStatus
+            filled = float(getattr(st, "filled", 0) or 0)
+            price = st.avgFillPrice or None
             if st.status == "Filled":
                 con.execute(
                     """UPDATE orders SET status = 'filled', filled_at = ?, fill_price = ?,
-                       detail = ? WHERE order_id = ?""",
-                    [datetime.now(), st.avgFillPrice or None, st.status, order_id],
+                       filled_qty = ?, detail = ? WHERE order_id = ?""",
+                    [datetime.now(), price, filled or qty, st.status, order_id],
                 )
                 results.append(f"{ticker}: FILLED @ {st.avgFillPrice}")
-            elif (
-                st.status == "Cancelled"
-                and suggestion_id in retry
-                and session_end is not None
-                and created_at < session_end
-            ):
+                continue
+            if st.status not in ("Cancelled", "ApiCancelled", "Inactive"):
+                results.append(f"{ticker}: still {st.status}")
+                continue
+            # Shares filled before the order ended are moi's own trade: record them, so
+            # they are neither taken for a trade made by hand nor bought again.
+            part_fill = f" after {filled:g} of {qty:g} shares" if filled else ""
+            if filled:
+                con.execute(
+                    "UPDATE orders SET filled_qty = ?, filled_at = ?, fill_price = ? "
+                    "WHERE order_id = ?",
+                    [filled, datetime.now(), price, order_id],
+                )
+            if _lapsed(st.status, trade, created_at, session_end) and suggestion_id in retry:
                 con.execute(
                     "UPDATE orders SET status = 'expired', detail = ? WHERE order_id = ?",
-                    ["unfilled at the close", order_id],
+                    ["unfilled at the close" + part_fill, order_id],
                 )
                 con.execute(
                     "UPDATE suggestions SET status = 'APPROVED' "
                     "WHERE id = ? AND status = 'EXECUTED'",
                     [suggestion_id],
                 )
-                results.append(f"{ticker}: EXPIRED unfilled — re-priced at the next open")
-            elif st.status in ("Cancelled", "ApiCancelled", "Inactive"):
-                con.execute(
-                    "UPDATE orders SET status = 'cancelled', detail = ? WHERE order_id = ?",
-                    [st.status, order_id],
-                )
                 results.append(
-                    f"{ticker}: {st.status} — suggestion {suggestion_id} was marked "
-                    "EXECUTED but 0 shares traded; review it"
+                    f"{ticker}: EXPIRED{part_fill or ' unfilled'} — the rest is re-priced at "
+                    "the next open (revoke it on the approval page to stop it)"
                 )
-            else:
-                results.append(f"{ticker}: still {st.status}")
+                continue
+            con.execute(
+                "UPDATE orders SET status = 'cancelled', detail = ? WHERE order_id = ?",
+                [st.status + part_fill, order_id],
+            )
+            results.append(
+                f"{ticker}: {st.status}{part_fill} — suggestion {suggestion_id} is not "
+                "sent again; review it"
+            )
     return results
 
 
 # --------------------------------------------------------------------------- #
 # Execution (broker side)
 # --------------------------------------------------------------------------- #
+def resolve_order(con: duckdb.DuckDBPyConnection, order_id: str, outcome: str) -> str:
+    """Settle by hand an order the broker has no record of, after checking TWS.
+
+    Without this, an order journaled as sent that never reached the broker (or whose
+    record TWS no longer returns) blocks its ticker for every later week.
+    """
+    outcome = outcome.strip().lower()
+    if outcome not in ("cancelled", "filled"):
+        raise SafetyError("an order can be resolved as 'cancelled' or 'filled'")
+    row = con.execute("SELECT ticker, status FROM orders WHERE order_id = ?", [order_id]).fetchone()
+    if row is None:
+        raise SafetyError(f"no order {order_id!r}")
+    ticker, status = str(row[0]), str(row[1])
+    if status not in ("submitted", "unknown"):
+        raise SafetyError(f"order {order_id} is already {status}")
+    con.execute(
+        """UPDATE orders SET status = ?, detail = 'resolved by hand',
+           filled_at = CASE WHEN ? = 'filled' THEN ? ELSE filled_at END
+           WHERE order_id = ?""",
+        [outcome, outcome, datetime.now(), order_id],
+    )
+    log.warning("order_resolved_by_hand", order_id=order_id, ticker=ticker, outcome=outcome)
+    return f"{ticker}: order {order_id} marked {outcome}"
+
+
+LATE_CANCEL = timedelta(minutes=2)  # a cancel this close to the bell is the close itself
+
+
+def _cancelled_at(trade: object) -> datetime | None:
+    """When the broker logged the cancellation, as local time; None when not known."""
+    for entry in reversed(list(getattr(trade, "log", None) or [])):
+        if getattr(entry, "status", "") in ("Cancelled", "ApiCancelled") and entry.time:
+            stamp: datetime = entry.time
+            return stamp.astimezone().replace(tzinfo=None) if stamp.tzinfo else stamp
+    return None
+
+
+def _lapsed(status: str, trade: object, created_at: datetime, session_end: datetime | None) -> bool:
+    """A one-day order the market closed on, as opposed to one cancelled by hand.
+
+    It was sent before the session that just ended closed, and the broker cancelled it
+    at the close. When the broker's log gives the cancel time, a cancel well before the
+    close was a person's; without a log the close is assumed.
+    """
+    if status != "Cancelled" or session_end is None or created_at >= session_end:
+        return False
+    cancelled = _cancelled_at(trade)
+    return cancelled is None or cancelled >= session_end - LATE_CANCEL
+
+
 def _pick_account(configured: str | None, accounts: list[str]) -> str:
     """The account orders go to: it must be one this broker session actually manages."""
     if not accounts:
@@ -440,16 +531,38 @@ def outdated_suggestions(con: duckdb.DuckDBPyConnection) -> set[str]:
 
     The risk rules bind when a suggestion is created. A later run re-evaluates them
     (a stop may have hit, the drawdown ladder may have engaged), so an approval given
-    against an earlier run no longer says what the rules allow.
+    against an earlier run no longer says what the rules allow. That holds for a run
+    that proposed nothing, too: the latest run is when the report was last built on a
+    live book, not when the newest suggestion was made.
     """
+    from moi.db import get_control
+    from moi.schedule.sitting import READY_KEY
+
+    latest = con.execute("SELECT max(created_at) FROM suggestions").fetchone()
+    runs = [latest[0]] if latest and latest[0] else []
+    raw = get_control(con, READY_KEY)
+    if raw:
+        with contextlib.suppress(ValueError):
+            runs.append(datetime.fromisoformat(raw))
+    if not runs:
+        return set()
     return {
         str(i)
         for (i,) in con.execute(
             """SELECT id FROM suggestions
-               WHERE status = 'APPROVED'
-                 AND created_at < (SELECT max(created_at) FROM suggestions) - INTERVAL 1 HOUR"""
+               WHERE status = 'APPROVED' AND created_at < ? - INTERVAL 1 HOUR""",
+            [max(runs)],
         ).fetchall()
     }
+
+
+def pending_buys(con: duckdb.DuckDBPyConnection) -> float:
+    """Cash already promised to buys that were sent and have not filled yet."""
+    row = con.execute(
+        """SELECT coalesce(sum(est_value), 0) FROM orders
+           WHERE side = 'BUY' AND status IN ('submitted', 'unknown')"""
+    ).fetchone()
+    return float(row[0]) * (1 + SLIPPAGE_GUARD) if row else 0.0
 
 
 def execute_approved(
@@ -514,13 +627,27 @@ def execute_approved(
             log.info("trading_window_open", until=until.isoformat(timespec="seconds"))
         # Everything is read for the one account the orders go to; options and other
         # non-stock positions on the same symbol must not be mistaken for shares.
-        summary = {r.tag: r.value for r in ib.accountSummary(account)}
+        rows = list(ib.accountSummary(account))
+        summary = {r.tag: r.value for r in rows}
+        # Prices are in USD: an account reported in another currency would size every
+        # order wrong by the exchange rate.
+        currencies = {
+            getattr(r, "currency", "USD") or "USD"
+            for r in rows
+            if r.tag in ("NetLiquidation", "TotalCashValue")
+        }
+        if currencies - {"USD"}:
+            raise SafetyError(
+                f"the account reports its value in {', '.join(sorted(currencies))}, not USD "
+                "— moi sizes orders in USD and refuses to guess an exchange rate"
+            )
         net_liq = float(summary.get("NetLiquidation", 0) or 0)
         held: dict[str, float] = {}
         for p in ib.positions(account):
             if getattr(p.contract, "secType", "STK") == "STK":
                 held[p.contract.symbol] = held.get(p.contract.symbol, 0.0) + float(p.position)
-        cash = float(summary.get("TotalCashValue", 0) or 0)
+        # A buy sent an hour ago that has not filled has not left the cash balance yet.
+        cash = float(summary.get("TotalCashValue", 0) or 0) - pending_buys(con)
 
         # One order per ticker: sizing reads the holdings once, so a second approved
         # suggestion for the same name (last week's, or a rerun) would buy the full
@@ -559,13 +686,9 @@ def execute_approved(
                     target_weight=tw or 0.0,
                     net_liquidation=net_liq,
                     held_quantity=held.get(ticker, 0.0),
+                    spent_today=batch_total,
                 )
                 check_cash(plan, cash=cash, already_buying=buy_total)
-                if batch_total + plan.est_value > settings.max_daily_usd:
-                    raise SafetyError(
-                        f"batch total ${batch_total + plan.est_value:,.0f} would exceed "
-                        f"max_daily_usd ${settings.max_daily_usd:,.0f}"
-                    )
                 batch_total += plan.est_value
                 if plan.side == "BUY":
                     buy_total += plan.est_value
@@ -613,12 +736,16 @@ def execute_approved(
                         order_id,
                     ],
                 )
-                con.execute(
-                    "UPDATE suggestions SET status = 'EXECUTED' WHERE id = ?",
-                    [plan.suggestion_id],
-                )
+                # A part of a larger sell leaves its suggestion open: the next run sends
+                # the next part once this one has filled.
+                if not plan.partial:
+                    con.execute(
+                        "UPDATE suggestions SET status = 'EXECUTED' WHERE id = ?",
+                        [plan.suggestion_id],
+                    )
                 results.append(
                     f"SUBMITTED {plan.side} {plan.quantity} {plan.ticker} @ {plan.limit_price}"
+                    + (" (part of a larger sell; the rest follows)" if plan.partial else "")
                 )
                 log.info("order_submitted", ticker=plan.ticker, qty=plan.quantity)
             except Exception as exc:

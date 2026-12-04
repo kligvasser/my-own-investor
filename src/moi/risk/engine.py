@@ -12,6 +12,13 @@ Rules (see ``config/risk.yaml``):
                      the fast average (and that average is rising), the rest above the slow
     exit             trailing stop from the highest close since entry; gate off → sleeve out
     blind            no fresh account snapshot → no new buys, loudly
+    stale            prices too old to judge: a stale proxy holds the sleeve (no buys, no
+                     exits) and a stale holding gets no stop, both loudly
+
+Stocks take the first claim on a cluster's room: the cap is shared with the theme ETFs,
+and those are trimmed to make room, never the other way round. Holdings the rules do
+not manage (anything outside the universe and the tradable ETFs) are counted against
+every cap but never traded: a cap they break is named for manual action.
 """
 
 from __future__ import annotations
@@ -24,6 +31,8 @@ import duckdb
 import pandas as pd
 
 from moi.risk.policy import AccountRules, EntryRules, RiskPolicy, get_policy
+
+STALE_PRICES = timedelta(days=7)  # a close older than this is not a reading of today
 
 # --------------------------------------------------------------------------- #
 # pure rules
@@ -75,6 +84,10 @@ class Trend:
     slow_on: bool = False
     fast_trigger: float | None = None  # close needed (held ``confirm_days``) to turn fast on
     slow_trigger: float | None = None
+    # False = too little or too old a history to judge. Unknown is not "off": the sleeve
+    # is held as it is (no buys, no exits) until the prices come back.
+    known: bool = True
+    note: str = ""
 
     def allowed_tranches(self, tranches: int) -> int:
         if self.slow_on:
@@ -86,7 +99,12 @@ def trend_state(prices: pd.Series, rules: EntryRules, proxy: str = "") -> Trend:
     """Evaluate the two-speed trend gate on a daily close series (oldest first)."""
     p = prices.dropna()
     if len(p) < rules.fast_ma + rules.rising_lookback:
-        return Trend(proxy=proxy, price=float(p.iloc[-1]) if len(p) else None)
+        return Trend(
+            proxy=proxy,
+            price=float(p.iloc[-1]) if len(p) else None,
+            known=False,
+            note=f"only {len(p)} closes of {proxy}",
+        )
     fast = p.rolling(rules.fast_ma).mean()
     slow = p.rolling(rules.slow_ma).mean()
     up_band, down_band = 1 + rules.band, 1 - rules.band
@@ -132,6 +150,8 @@ class PositionRisk:
     stop_hit: bool = False
     over_cap: bool = False
     is_theme_etf: bool = False  # tradable cluster-proxy ETF (stop applies, grandfathered)
+    managed: bool = True  # a universe stock or a tradable ETF: the rules may trade it
+    stale: bool = False  # its last close is too old to judge a stop on
 
     @property
     def from_high(self) -> float | None:
@@ -228,24 +248,23 @@ def _held_since(con: duckdb.DuckDBPyConnection, account: str) -> dict[str, date]
     return since
 
 
-def _recently_sold(con: duckdb.DuckDBPyConnection, days: int) -> set[str]:
-    cutoff = datetime.now() - timedelta(days=days)
-    sold = {
-        t
+def _recently_stopped(con: duckdb.DuckDBPyConnection, days: int, now: datetime) -> set[str]:
+    """Tickers a trailing stop sold within ``days``: no re-buy until the lockout ends.
+
+    Only stop exits lock a name out. A trim, a rotation or a sale the owner made by
+    hand says nothing about the name's trend, and locking it would block the next pick.
+    """
+    cutoff = now - timedelta(days=days)
+    return {
+        str(t)
         for (t,) in con.execute(
-            "SELECT DISTINCT ticker FROM orders "
-            "WHERE side = 'SELL' AND status = 'filled' AND filled_at >= ?",
+            """SELECT DISTINCT o.ticker FROM orders o
+               JOIN suggestions s ON s.id = o.suggestion_id
+               WHERE o.side = 'SELL' AND (o.status = 'filled' OR coalesce(o.filled_qty, 0) > 0)
+                 AND o.filled_at >= ? AND s.thesis LIKE '%trailing stop%'""",
             [cutoff],
         ).fetchall()
     }
-    sold |= {
-        t
-        for (t,) in con.execute(
-            "SELECT DISTINCT ticker FROM external_moves WHERE delta_qty < 0 AND detected_at >= ?",
-            [cutoff],
-        ).fetchall()
-    }
-    return sold
 
 
 def assess(
@@ -310,11 +329,10 @@ def assess(
         )
 
     # ---- positions -----------------------------------------------------------------
+    # A stock dropped from the universe is still a stock the system bought: it keeps its
+    # stop and counts in the sleeve until it is sold.
     universe = {
-        t
-        for (t,) in con.execute(
-            "SELECT ticker FROM universe WHERE active AND NOT is_benchmark"
-        ).fetchall()
+        t for (t,) in con.execute("SELECT ticker FROM universe WHERE NOT is_benchmark").fetchall()
     }
     etf_roles = {
         str(t): str(r or "core")
@@ -322,6 +340,7 @@ def assess(
             "SELECT ticker, etf_role FROM universe WHERE active AND tradable_etf"
         ).fetchall()
     }
+    stale_before = pd.Timestamp(now - STALE_PRICES)
     policy_start = pd.Timestamp(policy.policy_start)
     since = _held_since(con, account)
     rows = con.execute(
@@ -337,6 +356,8 @@ def assess(
         is_theme_etf = etf_roles.get(ticker) == "theme"
         entry = since.get(ticker)
         closes = _closes(con, ticker)
+        managed = in_universe or ticker in etf_roles
+        stale = managed and (not len(closes) or closes.index[-1] < stale_before)
         high_px = last_px = None
         if len(closes):
             last_px = float(closes.iloc[-1])
@@ -349,6 +370,7 @@ def assess(
             high_px = float(window.max()) if len(window) else last_px
         stop_hit = bool(
             (in_universe or is_theme_etf)
+            and not stale  # an old close cannot say where the price is today
             and high_px
             and last_px
             and last_px / high_px - 1 <= -policy.exit.trailing_stop
@@ -364,12 +386,21 @@ def assess(
                 last=last_px,
                 stop_hit=stop_hit,
                 over_cap=in_universe and weight > policy.sleeves.max_position + 0.005,
+                managed=managed,
+                stale=stale,
             )
         )
     # T-bill parking is not risk: it does not count against the drawdown ladder.
     report.invested = sum(w for t, w in weights.items() if etf_roles.get(t) != "cash")
     report.satellite_weight = sum(w for t, w in weights.items() if t in universe)
-    report.locked = _recently_sold(con, policy.exit.stop_lockout_days)
+    report.locked = _recently_stopped(con, policy.exit.stop_lockout_days, now)
+
+    stale_held = [p for p in report.positions if p.stale]
+    if stale_held:
+        report.breaches.append(
+            f"STALE: no recent price for {len(stale_held)} holding(s), so their stops "
+            "cannot be checked: " + ", ".join(p.ticker for p in stale_held)
+        )
 
     stops = [p for p in report.positions if p.stop_hit]
     if stops:
@@ -399,19 +430,30 @@ def assess(
     tranche_caps: list[float] = []
     for name, cluster in policy.clusters.items():
         exposure = 0.0
-        etf_exposure = 0.0
+        unmanaged: dict[str, float] = {}  # look-through the rules cannot trade away
+        stock_weight = 0.0
         first_entry: date | None = None
         for ticker, weight in weights.items():
             if cluster.universe and ticker in universe:
                 exposure += weight
+                stock_weight += weight
                 entry = since.get(ticker)
                 if entry and (first_entry is None or entry < first_entry):
                     first_entry = entry
             elif ticker in cluster.weights:
                 exposure += weight * cluster.weights[ticker]
-                etf_exposure += weight * cluster.weights[ticker]
+                if ticker not in etf_roles:
+                    unmanaged[ticker] = weight * cluster.weights[ticker]
         proxy_closes = _closes(con, cluster.proxy)
         trend = trend_state(proxy_closes, policy.entry, cluster.proxy)
+        if trend.known and (not len(proxy_closes) or proxy_closes.index[-1] < stale_before):
+            last = proxy_closes.index[-1].date() if len(proxy_closes) else "never"
+            trend = Trend(
+                proxy=cluster.proxy,
+                price=trend.price,
+                known=False,
+                note=f"{cluster.proxy} last closed {last}",
+            )
         allowed = trend.allowed_tranches(policy.entry.tranches)
         adds_allowed = True
         if first_entry is not None and len(proxy_closes):
@@ -429,12 +471,23 @@ def assess(
             )
         )
         if exposure > policy.sleeves.cluster_cap + 0.01:
+            manual = ""
+            if sum(unmanaged.values()) > policy.sleeves.cluster_cap + 0.01:
+                manual = (
+                    "; most of it is in holdings moi does not trade ("
+                    + ", ".join(sorted(unmanaged))
+                    + "): reduce them by hand"
+                )
             report.breaches.append(
                 f"CONCENTRATION: {name} is {exposure:.0%} of the account look-through "
-                f"(cap {policy.sleeves.cluster_cap:.0%})"
+                f"(cap {policy.sleeves.cluster_cap:.0%}){manual}"
             )
         if cluster.universe:
-            if allowed == 0:
+            if not trend.known:
+                report.buy_blocks.append(
+                    f"{name}: trend unknown ({trend.note}); the sleeve is held, no buys"
+                )
+            elif allowed == 0:
                 report.buy_blocks.append(
                     f"{name}: trend gate is off ({cluster.proxy} below its averages)"
                 )
@@ -444,9 +497,13 @@ def assess(
                     "(never add to a loser)"
                 )
             # The stock sleeve may fill the tranches the gate allows, inside whatever
-            # room the cluster cap leaves after ETFs.
-            by_gate = policy.sleeves.satellite_cap * allowed / policy.entry.tranches
-            by_cluster = max(0.0, policy.sleeves.cluster_cap - etf_exposure)
+            # room the cluster cap leaves after holdings the rules cannot trade. The
+            # theme ETFs give way to the stocks (``core_targets`` trims them).
+            if trend.known:
+                by_gate = policy.sleeves.satellite_cap * allowed / policy.entry.tranches
+            else:
+                by_gate = stock_weight  # unknown: hold what is there
+            by_cluster = max(0.0, policy.sleeves.cluster_cap - sum(unmanaged.values()))
             tranche_caps.append(min(by_gate, by_cluster))
 
     gate_cap = min(tranche_caps) if tranche_caps else policy.sleeves.satellite_cap
@@ -548,7 +605,9 @@ def render(report: RiskReport, policy: RiskPolicy | None = None) -> str:
             f"- Cluster {c.name}: {c.exposure:.0%} look-through (cap {c.cap:.0%}); "
             f"gate allows {c.allowed_tranches}/{policy.entry.tranches} of the sleeve"
         )
-        if t.price is not None and t.fast_trigger is not None:
+        if not t.known:
+            lines.append(f"  - Trend unknown ({t.note}): the sleeve is held, no buys or exits")
+        elif t.price is not None and t.fast_trigger is not None:
             slow = f", then full size above {t.slow_trigger:,.0f}" if t.slow_trigger else ""
             if c.allowed_tranches == 0:
                 lines.append(
@@ -562,6 +621,12 @@ def render(report: RiskReport, policy: RiskPolicy | None = None) -> str:
                     f"{t.slow_trigger:,.0f} for {policy.entry.confirm_days} days "
                     f"(now {t.price:,.0f})"
                 )
+    outside = [p for p in report.positions if not p.managed]
+    if outside:
+        lines.append(
+            "- Not managed by the rules (counted against the caps, never traded): "
+            + ", ".join(f"{p.ticker} {p.weight:.1%}" for p in outside)
+        )
     if report.breaches:
         lines.append("")
         lines.append("**Rule breaches:**")

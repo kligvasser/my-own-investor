@@ -25,13 +25,15 @@ from pathlib import Path
 from typing import Any
 
 from moi.config import ROOT, get_settings
-from moi.schedule.sitting import weekday_index
+from moi.schedule.sitting import FIRST_HOUR, LAST_HOUR, weekday_index
 
 AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
 COLLECT_AT = (6, 30)  # after the US close everywhere east of New York; before the open
-SITTING_HOURS = range(7, 24)  # sitting day
-MORNING_AFTER_HOURS = range(7, 16)
+SITTING_HOURS = range(FIRST_HOUR, 24)  # sitting day
+MORNING_AFTER_HOURS = range(FIRST_HOUR, LAST_HOUR + 1)
 TRADE_MINUTE = 40
+LOG_MAX_BYTES = 5_000_000
+ROTATED_LOGS = ("collect.log", "weekly.log", "trade.log")  # the dashboard keeps its own open
 
 
 def _job(label: str, moi_bin: Path, args: str, log: str, **extra: Any) -> dict[str, Any]:
@@ -81,8 +83,21 @@ def job_plists(
             "dashboard.log",
             RunAtLoad=True,
             KeepAlive=True,
+            ThrottleInterval=60,  # a dashboard that keeps crashing restarts once a minute
         )
     return jobs
+
+
+def rotate_logs(data_dir: Path | None = None) -> None:
+    """Keep each job log under LOG_MAX_BYTES: the full log becomes ``<name>.1``."""
+    folder = data_dir or ROOT / "data"
+    for name in ROTATED_LOGS:
+        path = folder / name
+        try:
+            if path.stat().st_size > LOG_MAX_BYTES:
+                path.replace(path.with_name(name + ".1"))
+        except OSError:
+            continue
 
 
 def _launchctl(*args: str) -> subprocess.CompletedProcess[str]:

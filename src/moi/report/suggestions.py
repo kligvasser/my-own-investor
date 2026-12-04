@@ -85,9 +85,9 @@ def current_universe_weights(con: duckdb.DuckDBPyConnection) -> dict[str, float]
     # suggestions the system cannot execute. They surface via benchmark_overlap() instead.
     universe = {
         t
-        for (t,) in con.execute(
-            "SELECT ticker FROM universe WHERE active AND NOT is_benchmark"
-        ).fetchall()
+        # Inactive too: a stock dropped from the universe is still one the system holds,
+        # and the rules must be able to sell it.
+        for (t,) in con.execute("SELECT ticker FROM universe WHERE NOT is_benchmark").fetchall()
     }
     now = datetime.now()
     weights: dict[str, float] = {}
@@ -132,7 +132,7 @@ def last_snapshot_weights(
     rows = con.execute(
         """SELECT s.ticker, s.market_value / s.net_liquidation, s.taken_at
            FROM portfolio_snapshots s
-           JOIN universe u ON u.ticker = s.ticker AND u.active AND NOT u.is_benchmark
+           JOIN universe u ON u.ticker = s.ticker AND NOT u.is_benchmark
            WHERE s.taken_at = (SELECT max(taken_at) FROM portfolio_snapshots)
              AND s.quantity > 0 AND s.net_liquidation > 0"""
     ).fetchall()

@@ -26,7 +26,8 @@ def decide(con: duckdb.DuckDBPyConnection, suggestion_id: str, decision: str) ->
         return False
     if row[0] == "APPROVED" and decision == "REJECTED":
         has_order = con.execute(
-            "SELECT 1 FROM orders WHERE suggestion_id = ? AND status NOT IN ('error', 'expired')",
+            "SELECT 1 FROM orders WHERE suggestion_id = ? AND status NOT IN ('error', 'expired') "
+            "AND NOT coalesce(part, FALSE)",
             [suggestion_id],
         ).fetchone()
         if has_order:
@@ -71,6 +72,7 @@ def approved_unexecuted(con: duckdb.DuckDBPyConnection) -> list[tuple[Any, ...]]
              AND NOT EXISTS (
                  SELECT 1 FROM orders o
                  WHERE o.suggestion_id = s.id AND o.status NOT IN ('error', 'expired')
+                                              AND NOT coalesce(o.part, FALSE)
              )
            ORDER BY s.created_at"""
     ).fetchall()

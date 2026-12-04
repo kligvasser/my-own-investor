@@ -10,6 +10,10 @@ launchd starts this every hour through the sitting day and the morning after. A 
    the next hourly start;
 4. builds the report, queues the suggestions, and tells the owner they are ready.
 
+A report that was built but never announced (the run died in between) is announced by
+the next run. If the last scheduled run of the week finds no report, the owner gets an
+SOS: no report means no orders that week.
+
 So the owner's part is to log in to TWS and wait for the notification.
 """
 
@@ -32,8 +36,11 @@ from moi.report.notify import send_once
 log = get_logger(__name__)
 
 READY_KEY = "weekly_ready_at"  # set by run_weekly when a report was built on a live book
+ANNOUNCED_KEY = "weekly_announced_at"  # set once the owner was told the report is ready
 COLLECTED_KEY = "collect_finished_at"  # set by the collectors' runner
 COLLECT_FRESH = timedelta(hours=12)
+FIRST_HOUR = 7  # the sitting runs start at this hour on the sitting day …
+LAST_HOUR = 15  # … and run until this hour the morning after
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
@@ -80,8 +87,26 @@ def announce(con: duckdb.DuckDBPyConnection) -> None:
     from moi.report.digest import send_ready
     from moi.schedule.trade import queue_url
 
+    mark(con, ANNOUNCED_KEY)  # first: a crash while sending costs the message, not a loop
     if send_ready(con) and sys.platform == "darwin" and _dashboard_up():
         subprocess.run(["open", queue_url()], check=False, timeout=10, capture_output=True)
+
+
+def _last_run(now: datetime, start: datetime) -> bool:
+    """Is this the last scheduled run of the week (the morning after, from LAST_HOUR)?"""
+    return now - start >= timedelta(days=1, hours=LAST_HOUR)
+
+
+def _missed(con: duckdb.DuckDBPyConnection, now: datetime, start: datetime) -> None:
+    if _last_run(now, start):
+        send_once(
+            con,
+            f"missed {start:%Y-%m-%d}",
+            "moi weekly report:\n• Not built this week: TWS was never reachable. No orders "
+            "go out until there is a report. Log in to TWS and run `moi weekly`.",
+            within=timedelta(days=6),
+            level="sos",
+        )
 
 
 def run_sitting(
@@ -103,6 +128,9 @@ def run_sitting(
     try:
         ready_at = _since(con, READY_KEY)
         if ready_at is not None and ready_at >= start:
+            announced = _since(con, ANNOUNCED_KEY)
+            if announced is None or announced < ready_at:
+                announce(con)
             return "done"
         collected = _since(con, COLLECTED_KEY)
         if collected is None or now - collected > COLLECT_FRESH:
@@ -123,6 +151,11 @@ def run_sitting(
     while not tws_reachable():
         if time.monotonic() >= deadline:
             log.info("sitting_waiting", reason="broker not reachable")
+            con = connect()
+            try:
+                _missed(con, now, start)
+            finally:
+                con.close()
             return "waiting"
         time.sleep(poll_seconds)
 
@@ -130,8 +163,18 @@ def run_sitting(
     try:
         try:
             run_weekly(con, with_llm=with_llm, require_broker=True)
-        except BrokerUnavailable:
+        except BrokerUnavailable as exc:
             log.info("sitting_waiting", reason="broker reachable but the account was not read")
+            send_once(
+                con,
+                "broker unreadable",
+                "moi weekly report:\n• TWS answers but the account could not be read "
+                f"({exc}). Check that the API is enabled and not read-only-blocked; the "
+                "next hourly run tries again.",
+                within=timedelta(hours=20),
+                level="warn",
+            )
+            _missed(con, now, start)
             return "waiting"
         announce(con)
         return "ready"

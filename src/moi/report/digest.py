@@ -36,6 +36,7 @@ DIGEST_KEY = "digest_day"
 SUMMARY_KEY = "weekly_summary"  # the report's summary paragraph, kept for the message
 MIN_GAP = timedelta(hours=18)  # two snapshots closer than this are the same day
 STALE_ACCOUNT = timedelta(hours=36)
+OLD_READING = timedelta(hours=20)  # older than this, the digest says when it was read
 MOVER = 0.015
 MAX_ACTIONS = 14
 MAX_BREACHES = 4
@@ -127,6 +128,8 @@ def _account_lines(con: duckdb.DuckDBPyConnection, now: datetime) -> list[str]:
         lines.append("<b>Account</b>: first reading, nothing to compare with yet")
     if get_settings().notify_amounts:
         lines[-1] += f" · ${latest.nlv:,.0f}"
+    if now - latest.at > OLD_READING:
+        lines[-1] += f" · as of {latest.at:%a %H:%M}"
 
     risk = assess(con)
     ladder = "ladder off" if risk.exposure_cap >= 1 else f"ladder ON, cap {risk.exposure_cap:.0%}"

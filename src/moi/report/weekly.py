@@ -114,10 +114,9 @@ def _swan(con: duckdb.DuckDBPyConnection) -> SwanReport | None:
 def plan_week(con: duckdb.DuckDBPyConnection, *, top_n: int = 12) -> WeeklyPlan:
     """Stage 1: ranking → risk rules → White Swan gate → diversified core → actions."""
     ranked = latest_scores(con)  # full ranking: the holdings review needs every rank
-    portfolio = build_portfolio(con, top_n=top_n, ranked=ranked)
     scores = {str(t): float(s) for t, s in zip(ranked["ticker"], ranked["score"], strict=True)}
 
-    current = current_universe_weights(con)
+    current = current_universe_weights(con)  # also stores the snapshot the rules judge
     stale_book_at = None
     if current is not None:
         held = current
@@ -126,8 +125,14 @@ def plan_week(con: duckdb.DuckDBPyConnection, *, top_n: int = 12) -> WeeklyPlan:
         fallback = last_snapshot_weights(con)
         held, stale_book_at = fallback if fallback else ({}, None)
 
-    # The ranking proposes, the policy disposes.
+    # The ranking proposes, the policy disposes. Names the rules are selling or have
+    # locked out never take a slot: the next name in the ranking gets it instead.
     risk = assess(con)
+    barred = set(risk.forced_exits) | {t for t in risk.locked if held.get(t, 0.0) == 0.0}
+    eligible = ranked[~ranked["ticker"].isin(barred)] if barred else ranked
+    if eligible.empty:
+        eligible = ranked  # build_portfolio needs a ranking; apply_policy still bars them
+    portfolio = build_portfolio(con, top_n=top_n, ranked=eligible)
     target, notes = apply_policy({p.ticker: p.weight for p in portfolio.positions}, held, risk)
 
     # White Swan is shown and logged in shadow mode. Only when binding may a category
@@ -298,7 +303,11 @@ def run_weekly(
         # Nothing was queued against a stale book, so nothing is claimed from it either.
         if plan.positions_known:
             record_weekly(con, plan.actions, plan.core, plan.risk, plan.swan)
-            store_target_book(con, plan.week.date(), {**plan.target, **plan.etf_target})
+            # The book the rules asked for includes what they leave alone: holdings
+            # outside the universe stay in it, or the shadow would look better or worse
+            # for positions no rule could have changed.
+            outside = {p.ticker: p.weight for p in plan.risk.positions if not p.managed}
+            store_target_book(con, plan.week.date(), {**outside, **plan.target, **plan.etf_target})
         learn_txt = render_learning(con)
     except Exception as exc:
         log.warning("learning_unavailable", error=str(exc)[:200])

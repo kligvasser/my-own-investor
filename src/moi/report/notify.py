@@ -16,17 +16,20 @@ Levels say how loud a message is:
 
 from __future__ import annotations
 
+import fcntl
 import html as html_lib
 import json
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import duckdb
 
-from moi.config import DATA_DIR
+from moi.config import DATA_DIR, get_settings
 from moi.logging import get_logger
 from moi.report import telegram
 
@@ -43,7 +46,14 @@ _BANNER_SCRIPT = (
 )
 _TAG = re.compile(r"<[^>]+>")
 _URL_QUERY = re.compile(r"(https?://[^\s?'\"<>]+)\?[^\s'\"<>]*")
+_SECRET_PARAM = re.compile(
+    r"((?:\?|&(?:amp;)?)(?:api_?key|apikey|key|token|access_token|secret|password)=)"
+    r"[^&\s'\"<>]+",
+    re.I,
+)
 _BOT_TOKEN = re.compile(r"bot\d+:[\w-]+")
+_ACCOUNT = re.compile(r"\b(?:DU|U|DF|F)\d{5,9}\b")
+_AMOUNT = re.compile(r"\$\s?\d[\d,]*(?:\.\d+)?")
 
 
 def esc(value: object) -> str:
@@ -56,9 +66,23 @@ def _plain(text: str) -> str:
 
 
 def redact(text: str) -> str:
-    """Drop what must not leave the machine by accident: URL query strings (API keys
-    travel there, and error messages quote the URL) and bot tokens."""
-    return _BOT_TOKEN.sub("bot<redacted>", _URL_QUERY.sub(r"\1?<redacted>", text))
+    """Drop secrets that error messages tend to quote: URL query strings (API keys
+    travel there), key/token parameters in relative URLs, and bot tokens.
+
+    The marker has no angle brackets, so redacted HTML stays valid HTML.
+    """
+    text = _URL_QUERY.sub(r"\1?[redacted]", text)
+    text = _SECRET_PARAM.sub(r"\1[redacted]", text)
+    return _BOT_TOKEN.sub("bot[redacted]", text)
+
+
+def for_phone(text: str) -> str:
+    """What leaves the machine for Telegram: no account numbers, and no dollar amounts
+    unless ``notify_amounts`` is on (bot chats are not end-to-end encrypted)."""
+    text = _ACCOUNT.sub("[account]", text)
+    if not get_settings().notify_amounts:
+        text = _AMOUNT.sub("$…", text)
+    return text
 
 
 def _local(text: str) -> None:
@@ -91,6 +115,24 @@ def _banner(text: str) -> None:
 # --------------------------------------------------------------------------- #
 # Outbox: Telegram messages that could not be delivered yet
 # --------------------------------------------------------------------------- #
+@contextmanager
+def _outbox_lock() -> Iterator[None]:
+    """Jobs run side by side (the hourly trade job, the daily collection): only one of
+    them may read and rewrite the outbox at a time."""
+    try:
+        OUTBOX.parent.mkdir(exist_ok=True)
+        fh = OUTBOX.with_suffix(".lock").open("a")
+    except OSError:
+        yield
+        return
+    with fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def _read_outbox() -> list[dict[str, object]]:
     try:
         lines = OUTBOX.read_text().splitlines()
@@ -123,13 +165,21 @@ def _queue(text: str, *, html: bool, silent: bool) -> None:
         "html": html,
         "silent": silent,
     }
-    _write_outbox([*_read_outbox(), entry])
+    with _outbox_lock():
+        _write_outbox([*_read_outbox(), entry])
 
 
 def flush_outbox() -> int:
     """Try to deliver what is waiting. Returns how many messages went out."""
+    if not OUTBOX.exists() or not telegram.configured():
+        return 0
+    with _outbox_lock():
+        return _flush()
+
+
+def _flush() -> int:
     entries = _read_outbox()
-    if not entries or not telegram.configured():
+    if not entries:
         return 0
     cutoff = datetime.now() - OUTBOX_KEEP
     sent = 0
@@ -145,8 +195,8 @@ def flush_outbox() -> int:
         is_html = bool(entry.get("html"))
         note = f"(delayed, from {at:%a %H:%M})"
         try:
-            telegram.send_message(f"{note}\n{text}", html=is_html, silent=bool(entry.get("silent")))
-            sent += 1
+            if _deliver(f"{note}\n{text}", html=is_html, silent=bool(entry.get("silent"))):
+                sent += 1
         except RuntimeError as exc:
             log.warning("outbox_still_waiting", reason=str(exc), waiting=len(entries) - i)
             left = entries[i:]  # keep the order; try all of them again next time
@@ -158,6 +208,26 @@ def flush_outbox() -> int:
 # --------------------------------------------------------------------------- #
 # Sending
 # --------------------------------------------------------------------------- #
+def _deliver(text: str, *, html: bool, silent: bool) -> bool:
+    """Send once. A message Telegram rejects (bad markup) goes again as plain text; if
+    that is rejected too it is dropped, so it can never block the messages behind it.
+
+    Returns False when dropped. Raises RuntimeError when it is worth trying later.
+    """
+    try:
+        telegram.send_message(text, html=html, silent=silent)
+        return True
+    except telegram.Rejected as exc:
+        log.warning("telegram_rejected", reason=str(exc), html=html)
+    if html:
+        try:
+            telegram.send_message(_plain(text), silent=silent)
+            return True
+        except telegram.Rejected as exc:
+            log.warning("telegram_rejected", reason=str(exc), html=False)
+    return False
+
+
 def send(text: str, *, level: str = "info", html: bool = False, silent: bool = False) -> bool:
     """Deliver a message. Returns True when Telegram accepted it, False otherwise.
 
@@ -171,12 +241,13 @@ def send(text: str, *, level: str = "info", html: bool = False, silent: bool = F
         log.warning("telegram_not_configured", note="alert kept in data/alerts.log only")
         return False
     flush_outbox()
+    phone = for_phone(body)
+    rings = silent and level != "sos"
     try:
-        telegram.send_message(body, html=html, silent=silent and level != "sos")
-        return True
+        return _deliver(phone, html=html, silent=rings)
     except RuntimeError as exc:
         log.warning("notify_failed", reason=str(exc))
-        _queue(body, html=html, silent=silent)
+        _queue(phone, html=html, silent=rings)
         return False
 
 

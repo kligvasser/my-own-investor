@@ -60,9 +60,9 @@ def approval_queue() -> None:
     if rows.empty:
         st.success("Nothing waiting for a decision.")
     else:
-        week = rows["week_end"].iloc[0]
+        week = pd.Timestamp(rows["week_end"].iloc[0])
         head, button = st.columns([4, 1])
-        head.caption(f"{len(rows)} pending · week ending {week}")
+        head.caption(f"{len(rows)} pending · week ending {week:%a %-d %b %Y}")
         with button:
             if st.button(f"Approve all {len(rows)}", key="approve_all", width="stretch"):
                 from moi.execute.queue import approve_all
@@ -86,8 +86,9 @@ def approval_queue() -> None:
                         size = f" · ≈ ${abs(delta_usd):,.0f} {'buy' if delta_usd > 0 else 'sell'}"
                 cw = f"{r['current_weight']:.1%}" if pd.notna(r["current_weight"]) else "—"
                 tw = f"{r['target_weight']:.1%}" if pd.notna(r["target_weight"]) else "—"
-                score = f"{r['score']:.3f}" if pd.notna(r["score"]) else "—"
-                st.caption(f"{cw} → {tw}{size} · score {score} · {r['confidence']}")
+                score = f" · score {r['score']:.3f}" if pd.notna(r["score"]) else ""
+                grade = f" · {r['confidence']}" if r["confidence"] else ""
+                st.caption(f"{cw} → {tw}{size}{score}{grade}")
                 if r["thesis"]:
                     st.markdown(f"**Thesis:** {plain(r['thesis'])}")
                 if r["bear_case"]:

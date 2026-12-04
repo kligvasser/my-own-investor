@@ -174,6 +174,7 @@ def test_weekly_claims_restate_rule_outputs(db) -> None:
     buy = Action("CIEN", "BUY", 0.0, 0.03, confidence="strong")
     gate = Action("FN", "SELL", 0.04, 0.0, rule="RISK EXIT — ai_tech: trend gate is off")
     ladder = Action("XLE", "TRIM", 0.14, 0.10, rule="RISK — scaled by the drawdown ladder")
+    blind = Action("ALAB", "SELL", 0.03, 0.0, rule="RISK EXIT — account snapshot is 5 days old")
     core = CorePlan(
         as_of=date(2026, 11, 30),
         rows=[
@@ -192,11 +193,12 @@ def test_weekly_claims_restate_rule_outputs(db) -> None:
     policy = RiskPolicy(clusters={"ai_tech": Cluster(proxy="SMH", universe=True, weights={})})
     got = {
         (c.source, c.subject, c.benchmark, c.direction)
-        for c in weekly_claims([sell, trim, buy, gate, ladder], core, risk, None, policy)
+        for c in weekly_claims([sell, trim, buy, gate, ladder, blind], core, risk, None, policy)
     }
     assert got == {
         ("risk_exit", "AAOI", "BIL", -1),
         ("gate_exit", "FN", "BIL", -1),  # a different rule on trial than the stop
+        # an exit for a blind account forecasts nothing about ALAB: no claim
         ("cluster_cap", "SMH", "BIL", -1),
         ("stock_pick", "CIEN", "SMH", 1),
         ("core_pick", "XLE", "SPY", 1),

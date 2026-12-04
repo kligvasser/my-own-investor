@@ -55,9 +55,15 @@ def weekly_claims(
                     a.confidence,
                 )
             )
-        elif a.action in ("SELL", "TRIM") and rule.startswith("RISK EXIT") and cash:
+        elif (
+            a.action in ("SELL", "TRIM")
+            and rule.startswith("RISK EXIT")
+            and ("trailing stop" in rule or "trend gate is off" in rule)
+            and cash
+        ):
             # A stop and a closed entry gate are different rules on trial: keep their
-            # records apart.
+            # records apart. Other exits (the drawdown ladder, a blind account, an
+            # unknown trend) are not a forecast about the stock and claim nothing.
             stopped = "trailing stop" in rule
             claims.append(
                 Claim(

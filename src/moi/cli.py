@@ -238,9 +238,11 @@ def collect_all_cmd() -> None:
     from moi.schedule import health
 
     # Scheduled job: wait out a dashboard-launched run instead of dying on the lock.
-    with health.watched("collect", ignore=(duckdb.IOException,)):
+    # Busy even after the wait is worth a word at once: there is no retry until tomorrow.
+    with health.watched("collect", ignore=(duckdb.IOException,), busy_threshold=1):
         con = connect(wait_lock_seconds=900)
         results = collect_everything(con)
+    health.beat("collect")
     typer.echo("\ncollect all — summary")
     failed = False
     for name, outcome in results:
@@ -248,15 +250,19 @@ def collect_all_cmd() -> None:
         if not outcome.startswith("ok"):
             failed = True
         typer.secho(f"  {name:12} {outcome}", fg=color)
+    # One bad day of a free data source is normal; two in a row is worth a message.
     health.report_many(
         {f"collect.{name}": (not outcome.startswith("ok"), outcome) for name, outcome in results},
         group="daily collection",
+        threshold=2,
     )
     try:
         if send_daily(con):
             typer.echo("  daily digest sent")
+        health.report("daily digest", failed=False)
     except Exception as exc:  # the digest must never fail the collection
         typer.secho(f"  daily digest failed: {type(exc).__name__}", fg=typer.colors.YELLOW)
+        health.report("daily digest", failed=True, detail=f"{type(exc).__name__}: {exc}")
     if failed:
         raise typer.Exit(code=1)
 
@@ -608,13 +614,18 @@ def execute(
 
         from moi.report.notify import flush_outbox
         from moi.schedule import health
-        from moi.schedule.trade import market_phase, run_armed
+        from moi.schedule.launchd import rotate_logs
+        from moi.schedule.trade import COLLECT_OVERDUE, market_phase, run_armed
 
-        flush_outbox()  # the hourly run is also the retry for undelivered messages
+        # The hourly run is also the routine's caretaker: it retries undelivered
+        # messages, keeps the logs small, and notices a daily collection that stopped.
+        flush_outbox()
+        rotate_logs()
+        health.check_overdue({"collect": COLLECT_OVERDUE})
         if market_phase() == "closed":
             return  # every hour, all week: stay off the database outside the session
         try:
-            with health.watched("trading job", ignore=(duckdb.IOException,)):
+            with health.watched("trading job", ignore=(duckdb.IOException,), busy_threshold=3):
                 for line in run_armed(connect(wait_lock_seconds=600)):
                     typer.echo(f"  {line}")
         except duckdb.IOException:
@@ -845,7 +856,7 @@ def weekly(
         from moi.schedule.sitting import run_sitting
 
         try:
-            with health.watched("weekly report", ignore=(duckdb.IOException,)):
+            with health.watched("weekly report", ignore=(duckdb.IOException,), busy_threshold=3):
                 outcome = run_sitting(lambda: connect(wait_lock_seconds=900), with_llm=not no_llm)
         except duckdb.IOException:
             typer.echo("database busy — the next hourly run will try again")
@@ -862,11 +873,29 @@ def weekly(
 @app.command("orders")
 def orders_cmd(
     sync: bool = typer.Option(False, "--sync", help="Reconcile fills with IBKR (needs gateway)."),
+    resolve: str | None = typer.Option(
+        None,
+        "--resolve",
+        metavar="ORDER_ID",
+        help="Settle an order TWS has no record of (check TWS first).",
+    ),
+    outcome: str = typer.Option(
+        "cancelled", "--as", help="With --resolve: what happened to it, cancelled or filled."
+    ),
 ) -> None:
     """List recent orders; --sync updates their status from the broker."""
     from moi.db import connect
 
     con = connect()
+    if resolve:
+        from moi.execute.executor import SafetyError, resolve_order
+
+        try:
+            typer.secho(resolve_order(con, resolve, outcome), fg=typer.colors.GREEN)
+        except SafetyError as exc:
+            typer.secho(f"REFUSED: {exc}", fg=typer.colors.RED)
+            raise typer.Exit(code=1) from exc
+        return
     if sync:
         from moi.execute.executor import sync_fills
 
@@ -877,11 +906,12 @@ def orders_cmd(
             typer.secho(str(exc), fg=typer.colors.RED)
             raise typer.Exit(code=1) from exc
     rows = con.execute(
-        """SELECT created_at, ticker, side, quantity, limit_price, status, fill_price
+        """SELECT created_at, ticker, side, quantity, limit_price, status, fill_price, order_id
            FROM orders ORDER BY created_at DESC LIMIT 20"""
     ).fetchall()
-    for created, ticker, side, qty, lim, st, fill in rows:
-        typer.echo(f"  {created} {side:4} {qty:>6} {ticker:6} lim={lim} {st} fill={fill}")
+    for created, ticker, side, qty, lim, st, fill, oid in rows:
+        open_id = f"  id={oid}" if st in ("submitted", "unknown") else ""
+        typer.echo(f"  {created} {side:4} {qty:>6} {ticker:6} lim={lim} {st} fill={fill}{open_id}")
     if not rows:
         typer.echo("No orders journaled yet.")
 

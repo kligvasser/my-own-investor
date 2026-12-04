@@ -40,12 +40,20 @@ def snapshot_account(con: duckdb.DuckDBPyConnection) -> bool:
 def _own_order_qty(
     con: duckdb.DuckDBPyConnection, ticker: str, t0: datetime, t1: datetime
 ) -> float:
-    """Signed quantity moi's own filled orders explain for (t0, t1]."""
+    """Signed quantity moi's own orders explain for (t0, t1].
+
+    That includes the shares an order filled before it lapsed or was cancelled.
+    """
     row = con.execute(
         """
-        SELECT coalesce(sum(CASE WHEN side = 'BUY' THEN quantity ELSE -quantity END), 0)
-        FROM orders
-        WHERE ticker = ? AND status = 'filled' AND filled_at > ? AND filled_at <= ?
+        SELECT coalesce(sum(CASE WHEN side = 'BUY' THEN q ELSE -q END), 0)
+        FROM (
+            SELECT side, filled_at,
+                   CASE WHEN status = 'filled' THEN coalesce(filled_qty, quantity)
+                        ELSE coalesce(filled_qty, 0) END AS q
+            FROM orders WHERE ticker = ?
+        )
+        WHERE q > 0 AND filled_at > ? AND filled_at <= ?
         """,
         [ticker, t0, t1],
     ).fetchone()
