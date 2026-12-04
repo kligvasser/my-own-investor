@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from moi.config import get_settings
 from moi.report import notify
 
 
@@ -20,10 +21,9 @@ def test_send_logs_locally_and_passes_text_as_argument(
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(notify, "ALERT_LOG", tmp_path / "alerts.log")
-    monkeypatch.setattr(notify.sys, "platform", "darwin")
+    monkeypatch.setattr(notify, "BANNERS", True)
     monkeypatch.setattr(notify.subprocess, "run", fake_run)
-    monkeypatch.setenv("MOI_TELEGRAM_BOT_TOKEN", "")
-    notify.get_settings.cache_clear()
+    monkeypatch.setattr(get_settings(), "telegram_bot_token", None)
 
     hostile = 'x" & do shell script "id" & "'
     assert notify.send(f"moi alert\n• {hostile}") is False  # no Telegram configured
@@ -31,4 +31,3 @@ def test_send_logs_locally_and_passes_text_as_argument(
     (cmd,) = calls
     assert cmd[0] == "osascript" and cmd[-2] == "--" and cmd[-1] == hostile
     assert hostile not in cmd[2]  # the script itself is constant
-    notify.get_settings.cache_clear()

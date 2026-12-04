@@ -91,4 +91,8 @@ def collect_everything(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
         except Exception as exc:
             log.error("collect_step_failed", step=name, error=str(exc))
             results.append((name, f"ERROR: {exc}"))
+    # The weekly sitting skips its own collection when this one is recent.
+    from moi.schedule.sitting import COLLECTED_KEY, mark
+
+    mark(con, COLLECTED_KEY)
     return results

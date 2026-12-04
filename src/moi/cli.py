@@ -229,12 +229,18 @@ def collect_social_cmd(
 
 @collect_app.command("all")
 def collect_all_cmd() -> None:
-    """Run every collector in sequence (nightly job). Failures don't abort the run."""
+    """Run every collector in sequence (daily job). Failures don't abort the run."""
+    import duckdb
+
     from moi.db import connect
     from moi.ingest.runner import collect_everything
+    from moi.report.digest import send_daily
+    from moi.schedule import health
 
     # Scheduled job: wait out a dashboard-launched run instead of dying on the lock.
-    results = collect_everything(connect(wait_lock_seconds=900))
+    with health.watched("collect", ignore=(duckdb.IOException,)):
+        con = connect(wait_lock_seconds=900)
+        results = collect_everything(con)
     typer.echo("\ncollect all — summary")
     failed = False
     for name, outcome in results:
@@ -242,6 +248,15 @@ def collect_all_cmd() -> None:
         if not outcome.startswith("ok"):
             failed = True
         typer.secho(f"  {name:12} {outcome}", fg=color)
+    health.report_many(
+        {f"collect.{name}": (not outcome.startswith("ok"), outcome) for name, outcome in results},
+        group="daily collection",
+    )
+    try:
+        if send_daily(con):
+            typer.echo("  daily digest sent")
+    except Exception as exc:  # the digest must never fail the collection
+        typer.secho(f"  daily digest failed: {type(exc).__name__}", fg=typer.colors.YELLOW)
     if failed:
         raise typer.Exit(code=1)
 
@@ -531,17 +546,80 @@ def lock_cmd() -> None:
     typer.secho("Trading locked.", fg=typer.colors.GREEN)
 
 
+@app.command("arm")
+def arm_cmd() -> None:
+    """Arm the approved suggestions so the scheduled job may send them unattended."""
+    from moi.config import get_settings
+    from moi.db import connect
+    from moi.execute.arming import arm, armable
+    from moi.execute.executor import SafetyError
+
+    con = connect()
+    batch = armable(con)
+    if not batch:
+        typer.echo("Nothing approved to arm.")
+        raise typer.Exit(code=1)
+    for _sid, ticker, action, tw in batch:
+        typer.echo(f"  {action:5} {ticker:6}" + (f" → {tw:.1%}" if tw is not None else ""))
+    key = None
+    if get_settings().trading_unlock_key:
+        key = typer.prompt("Unlock key", hide_input=True)
+    try:
+        armed = arm(con, key)
+    except SafetyError as exc:
+        typer.secho(f"REFUSED: {exc}", fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    typer.secho(
+        f"Armed {len(armed.ids)} order(s) until {armed.expires_at:%a %d %b %H:%M}. They go "
+        "out after the next US market open — `moi disarm` withdraws them.",
+        fg=typer.colors.YELLOW,
+    )
+
+
+@app.command("disarm")
+def disarm_cmd() -> None:
+    """Withdraw the armed batch (orders already sent are not affected)."""
+    from moi.execute.arming import disarm
+
+    disarm()
+    typer.secho("Disarmed.", fg=typer.colors.GREEN)
+
+
 @app.command("execute")
 def execute(
     yes: bool = typer.Option(False, "--yes", help="Skip the live-account confirmation prompt."),
+    armed: bool = typer.Option(
+        False,
+        "--armed",
+        help="Scheduled, unattended run: send only the armed batch, only in US market hours.",
+    ),
 ) -> None:
     """Place orders for APPROVED suggestions (paper account only unless allow_live).
 
     On a non-paper account the full batch (orders + total dollars) is shown and must
     be confirmed interactively before anything is sent, unless --yes is passed.
+    With --armed nothing is asked: the batch was confirmed when it was armed.
     """
     from moi.db import connect
     from moi.execute.executor import PlannedOrder, SafetyError, execute_approved
+
+    if armed:
+        import duckdb
+
+        from moi.report.notify import flush_outbox
+        from moi.schedule import health
+        from moi.schedule.trade import market_phase, run_armed
+
+        flush_outbox()  # the hourly run is also the retry for undelivered messages
+        if market_phase() == "closed":
+            return  # every hour, all week: stay off the database outside the session
+        try:
+            with health.watched("trading job", ignore=(duckdb.IOException,)):
+                for line in run_armed(connect(wait_lock_seconds=600)):
+                    typer.echo(f"  {line}")
+        except duckdb.IOException:
+            typer.echo("database busy — the next hourly run will try again")
+        return
 
     def confirm(account: str, plans: list[PlannedOrder]) -> bool:
         total = sum(p.est_value for p in plans)
@@ -580,11 +658,15 @@ def dashboard(
         help="Address to serve on. The default is this machine only: the dashboard has "
         "no login and can approve suggestions.",
     ),
+    headless: bool = typer.Option(
+        False, "--headless", help="Do not open a browser (for the always-on service)."
+    ),
 ) -> None:
     """Launch the Streamlit dashboard (this machine only, unless --host says otherwise)."""
     import subprocess
+    import sys
 
-    from moi.config import ROOT
+    from moi.config import ROOT, get_settings
 
     if host not in ("127.0.0.1", "localhost", "::1"):
         typer.secho(
@@ -592,10 +674,119 @@ def dashboard(
             "and approve suggestions.",
             fg=typer.colors.YELLOW,
         )
-    subprocess.run(
-        ["streamlit", "run", str(ROOT / "dashboard" / "app.py"), "--server.address", host],
-        check=False,
-    )
+    command = [
+        sys.executable,
+        "-m",
+        "streamlit",
+        "run",
+        str(ROOT / "dashboard" / "app.py"),
+        "--server.address",
+        host,
+        "--server.port",
+        str(get_settings().dashboard_port),
+    ]
+    if headless:
+        command += ["--server.headless", "true", "--browser.gatherUsageStats", "false"]
+    subprocess.run(command, check=False)
+
+
+# --------------------------------------------------------------------------- #
+# notifications
+# --------------------------------------------------------------------------- #
+notify_app = typer.Typer(help="Telegram notifications.")
+app.add_typer(notify_app, name="notify")
+
+
+@notify_app.command("test")
+def notify_test() -> None:
+    """Send a test message to the configured Telegram chat."""
+    from moi.report import telegram
+
+    if not telegram.configured():
+        typer.secho(
+            "Telegram is not configured: set MOI_TELEGRAM_BOT_TOKEN and "
+            "MOI_TELEGRAM_CHAT_ID in .env.",
+            fg=typer.colors.YELLOW,
+        )
+        raise typer.Exit(code=1)
+    try:
+        telegram.send_message("✅ moi is connected. Alerts and digests will arrive here.")
+    except RuntimeError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    typer.secho("Sent. Check the chat.", fg=typer.colors.GREEN)
+
+
+@notify_app.command("digest")
+def notify_digest(
+    send_it: bool = typer.Option(
+        False, "--send", help="Send it now (also when today's digest already went out)."
+    ),
+) -> None:
+    """Show the daily digest; --send delivers it."""
+    from moi.db import connect
+    from moi.report.digest import compose_daily, send_daily
+
+    if send_it:
+        send_daily(connect(), force=True)
+        typer.secho("Digest sent.", fg=typer.colors.GREEN)
+        return
+    typer.echo(compose_daily(connect(read_only=True)))
+
+
+# --------------------------------------------------------------------------- #
+# schedule
+# --------------------------------------------------------------------------- #
+schedule_app = typer.Typer(help="The weekly routine's scheduled jobs (macOS launchd).")
+app.add_typer(schedule_app, name="schedule")
+
+
+@schedule_app.command("install")
+def schedule_install(
+    dashboard: bool = typer.Option(
+        True, "--dashboard/--no-dashboard", help="Also keep the dashboard running."
+    ),
+) -> None:
+    """Install or refresh the jobs: daily collection, weekly report, armed orders."""
+    from moi.schedule import launchd
+
+    try:
+        labels = launchd.install(dashboard=dashboard)
+    except RuntimeError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    for label in labels:
+        typer.secho(f"  loaded {label}", fg=typer.colors.GREEN)
+
+
+@schedule_app.command("status")
+def schedule_status() -> None:
+    """Show which jobs are installed and how their last run ended."""
+    from moi.schedule import launchd
+
+    try:
+        rows = launchd.status()
+    except RuntimeError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    for label, loaded, detail in rows:
+        typer.secho(
+            f"  {label:20} {detail}", fg=typer.colors.GREEN if loaded else typer.colors.YELLOW
+        )
+
+
+@schedule_app.command("remove")
+def schedule_remove() -> None:
+    """Unload and delete every moi job."""
+    from moi.schedule import launchd
+
+    try:
+        labels = launchd.remove()
+    except RuntimeError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    for label in labels:
+        typer.echo(f"  removed {label}")
 
 
 # --------------------------------------------------------------------------- #
@@ -637,10 +828,30 @@ def weekly(
     no_llm: bool = typer.Option(False, "--no-llm", help="Numbers-only report (skip agents)."),
     top_n: int = typer.Option(12, help="Max positions in the target portfolio."),
     collect: bool = typer.Option(False, "--collect", help="Run all collectors first."),
+    auto: bool = typer.Option(
+        False,
+        "--auto",
+        help="Scheduled run: build this week's report once, waiting for the broker login.",
+    ),
 ) -> None:
     """Run the full weekly pipeline: [collect →] features → portfolio → suggestions → report."""
     from moi.db import connect
     from moi.report.weekly import run_weekly
+
+    if auto:
+        import duckdb
+
+        from moi.schedule import health
+        from moi.schedule.sitting import run_sitting
+
+        try:
+            with health.watched("weekly report", ignore=(duckdb.IOException,)):
+                outcome = run_sitting(lambda: connect(wait_lock_seconds=900), with_llm=not no_llm)
+        except duckdb.IOException:
+            typer.echo("database busy — the next hourly run will try again")
+            return
+        typer.echo(f"weekly sitting: {outcome}")
+        return
 
     path = run_weekly(
         connect(wait_lock_seconds=900), with_llm=not no_llm, top_n=top_n, collect=collect

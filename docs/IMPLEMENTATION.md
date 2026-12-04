@@ -378,8 +378,14 @@ account-level risk control. The ranking still proposes; these layers decide.
   month-ends and stop aligned with live; ledger settles only on fresh prices; story
   de-duplication no longer merges opposite headlines; strict `swan.yaml` validation;
   alert checks isolated from each other. Tests 183 → 223.
+- [x] **Weekly routine**: `moi schedule install` (launchd jobs for collection, the
+  report, armed orders and the dashboard); the report waits for the broker login and
+  announces itself; arming a reviewed batch replaces the typed confirmation; unattended
+  orders last one day and are re-priced if unfilled. Tests 223 → 266.
 - [ ] Survivorship-free stock universe (needs a source of delisted tickers)
-- [ ] Telegram alerts
+- [x] **Telegram**: SOS, notices and confirmations by level; job-failure alerts with
+  recovery; daily digest with a weekly review; report-ready summary; an outbox that
+  retries undelivered messages. Tests 266 → 291.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has

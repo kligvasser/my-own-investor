@@ -14,7 +14,8 @@ ETF core. Stock picking is a capped sleeve. A human approves every order.
 
 ## The weekly decision, step by step
 
-`moi weekly` (Saturday job) runs `report/weekly.py`:
+`moi weekly` runs `report/weekly.py`. The scheduled routine starts it on the sitting day
+once the broker is logged in (see [The weekly routine](#the-weekly-routine)):
 
 ```
 ranking ──► risk rules ──► White Swan gate ──► diversified core ──► actions
@@ -43,6 +44,39 @@ ranking ──► risk rules ──► White Swan gate ──► diversified cor
    stored: sizes against a stale book would be wrong.
 8. **Learning loop** (`learn/`) freezes this week's claims and reports how earlier ones
    turned out.
+
+## The weekly routine
+
+`moi schedule install` writes four launchd jobs (`schedule/launchd.py`). Between two
+sittings everything runs on its own; the owner logs in to TWS, reviews, approves, arms.
+
+| Job | When | What it does |
+|---|---|---|
+| `com.moi.collect` | daily 06:30 | Collects data, labels stories, scores due claims, runs the alert checks |
+| `com.moi.weekly` | hourly on the sitting day and the next morning | `moi weekly --auto`: builds the week's report once, then exits at once |
+| `com.moi.trade` | hourly | `moi execute --armed`: sends armed orders in US market hours, nothing outside them |
+| `com.moi.dashboard` | always | The dashboard on `127.0.0.1` |
+
+**The report waits for the broker** (`schedule/sitting.py`). Every order is sized
+against the live account, so a report built with TWS logged out would queue nothing.
+The job says once that it is waiting, polls, builds the report when the account can be
+read, then notifies and opens the approval page.
+
+**Arming** (`execute/arming.py`) is how orders go out unattended. It freezes the list of
+approved suggestion ids, signs it with the unlock key, and lapses after `arm_days`. The
+trading job sends only what is on that list. An approval given later is not sent until
+the owner arms again; a new weekly report clears the list.
+
+**The trading job** (`schedule/trade.py`) asks the New York clock what to do:
+
+- *Open* (09:35 to 15:50 ET): reconcile earlier orders, then send what is left of the
+  armed batch. A buy waiting for cash from a sell goes out an hour later.
+- *After the close*: orders last one day. One that lapsed unfilled goes back on the
+  list and is re-priced from the new close at the next open. One summary is sent.
+- *Closed*: nothing.
+
+An order cancelled by hand in TWS during its session stays cancelled. To stop an armed
+order, revoke it on the approval page, disarm, or use the kill switch.
 
 ## The rules
 
@@ -123,9 +157,12 @@ in code and covered by tests:
   daily budget until reconciled.
 - Orders are sized from live broker state at execution time. Prices older than 7 days
   size nothing.
-- Paper sessions only unless `allow_live` is set; live batches are printed and need a
-  typed confirmation; an optional unlock key opens a 60-minute window. Paper is read
-  from the broker session, not from a setting, and every order names its account.
+- Paper sessions only unless `allow_live` is set. A live batch needs the owner's
+  confirmation: typed at the terminal inside a 60-minute unlock window, or given in
+  advance by arming the reviewed batch with the unlock key. Paper is read from the
+  broker session, not from a setting, and every order names its account.
+- Arming bypasses only those interactive steps. Every other check here applies to each
+  unattended order, and arming is refused while `ibkr.readonly` is on.
 - Kill switch backed by a file, so it works while the database is locked.
 
 Untrusted text (headlines, social posts, filings) is treated as data everywhere: it is
@@ -135,6 +172,30 @@ output is either prose or a schema-checked label.
 
 The dashboard has no login and can approve suggestions, so it serves this machine only
 unless started with `moi dashboard --host`.
+
+## Notifications
+
+Every message goes to `data/alerts.log` and a desktop banner, and to Telegram when a bot
+is configured (`report/notify.py`, `report/telegram.py`). Four levels: SOS, notice,
+done, routine.
+
+- **Alerts** (`orchestrator/watch.py`) run with the daily collection. Rule breaches,
+  stuck orders and broken checks are SOS; the rest go out together as notices. Each is
+  sent once per cool-down.
+- **Job health** (`schedule/health.py`). Every scheduled run reports its outcome. A job
+  or a data source that starts failing raises one SOS, stays quiet while it keeps
+  failing, and sends one message when it works again. The state is a file, so it works
+  when the database is the thing that broke.
+- **Digests** (`report/digest.py`). One daily message after the collection, with a
+  review of the week on the day before the sitting, and a summary when the weekly
+  report is ready. A digest is recorded before it is sent, so there is never a second
+  one for the same day.
+- **Outbox.** A Telegram message that could not be delivered is kept and sent by the
+  next hourly run, marked as delayed, for up to three days.
+
+Messages built from data are escaped, URL query strings and bot tokens are stripped
+from every message before it leaves, and Telegram errors never carry the request URL.
+The bot is outgoing only.
 
 ## Data
 
@@ -151,7 +212,7 @@ DuckDB allows one writer, so only one `moi` pipeline process runs at a time.
 | last30days engine | Community sentiment |
 | Quiver / Unusual Whales (optional) | Congressional trades |
 
-The nightly job (`moi collect all`) runs the collectors, then labels new stories, logs
+The daily job (`moi collect all`) runs the collectors, then labels new stories, logs
 driver and category states, scores due predictions, and runs the alert checks.
 
 ## Code map
@@ -168,10 +229,11 @@ src/moi/
   ml/            stock ranking and the stock sleeve
   features/      point-in-time features for the ranking
   backtest/      walk-forward ranking backtest; policy replay
-  report/        weekly pipeline, digests, markdown and HTML, notifications
+  report/        weekly pipeline, digests, markdown and HTML, notifications, Telegram
   orchestrator/  agent roles, urgent alerts
-  execute/       approval queue and the order layer with its safety rails
-  ingest/        collectors and the nightly runner
+  execute/       approval queue, arming, and the order layer with its safety rails
+  schedule/      the weekly routine: scheduled report, armed orders, job health, launchd
+  ingest/        collectors and the daily runner
   migrations/    SQL, applied in order on connect
   cli.py  ops.py  db.py  config.py
 dashboard/       Streamlit app: Operate, My money, Rules, Research
@@ -195,7 +257,15 @@ job at a time and data pages show a "database busy" notice while it holds the lo
 - The stock universe is hand-curated, so absolute backtest returns carry survivorship
   bias. The crowding sensor has the same bias when replayed on past dates.
 - The risk rules bind when a suggestion is created. Between the weekly run and the
-  moment you execute, only the executor's own rails apply.
+  moment an order is sent, only the executor's own rails apply.
+- Unattended orders are limit orders at the last stored close plus or minus 1%. After a
+  larger gap an order does not fill that day; it is re-priced the next day, so a forced
+  exit can take more than one session.
+- The trading job does not know US market holidays. A one-day order sent on a holiday
+  waits for the next session.
+- The routine needs TWS to stay logged in through the week (its auto-restart setting)
+  and a fresh login after IBKR's weekly reset. Without it the job reports that it could
+  not send.
 - Deposits and withdrawals must be listed by hand (`config/flows.local.yaml`);
   an unlisted withdrawal reads as a loss.
 - The ranking backtest covers one bullish regime.

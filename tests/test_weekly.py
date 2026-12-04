@@ -182,3 +182,33 @@ def test_run_weekly_blind_stores_nothing(db: Any, stubs: dict[str, Any]) -> None
     assert "BLIND" in path.read_text()
     assert db.execute("SELECT count(*) FROM suggestions").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM target_books").fetchone()[0] == 0
+
+
+def test_scheduled_run_refuses_to_build_a_blind_report(db: Any, stubs: dict[str, Any]) -> None:
+    """The scheduled sitting waits for the broker instead of writing a report nobody can use."""
+    from moi.schedule.sitting import READY_KEY, BrokerUnavailable
+
+    _seed(db, smh=[100 + i * 0.5 for i in range(260)], holdings={"AAA": 4_000}, nlv=100_000)
+    stubs["held"] = None
+    with pytest.raises(BrokerUnavailable):
+        weekly.run_weekly(db, with_llm=False, require_broker=True)
+    assert db.execute("SELECT count(*) FROM controls WHERE key = ?", [READY_KEY]).fetchone() == (0,)
+
+
+def test_a_new_report_marks_the_week_ready_and_clears_the_armed_batch(
+    db: Any, stubs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from moi.config import get_settings
+    from moi.execute.arming import arm, armed_batch
+    from moi.schedule.sitting import READY_KEY
+
+    _seed(db, smh=[100 + i * 0.5 for i in range(260)], holdings={}, nlv=100_000)
+    monkeypatch.setattr(get_settings().ibkr, "readonly", False)
+    monkeypatch.setattr(get_settings(), "trading_unlock_key", None)
+    weekly.run_weekly(db, with_llm=False)
+    db.execute("UPDATE suggestions SET status = 'APPROVED', decided_at = now()")
+    assert arm(db) and armed_batch() is not None
+
+    weekly.run_weekly(db, with_llm=False, require_broker=True)
+    assert armed_batch() is None  # last run's approvals were voided with it
+    assert db.execute("SELECT count(*) FROM controls WHERE key = ?", [READY_KEY]).fetchone() == (1,)

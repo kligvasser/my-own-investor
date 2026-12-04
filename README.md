@@ -29,11 +29,30 @@ your click.
 Claude agents then write a thesis, a bear case and a confidence grade for each
 suggestion. They explain the rules. They cannot change them.
 
+## Once a week
+
+`moi schedule install` sets up the routine (macOS). Your part is one sitting a week:
+
+1. **Log in to TWS** on the sitting day (Sunday by default). The report builds itself
+   once the broker is reachable.
+2. **Review** when the notification arrives. The approval page opens on its own.
+3. **Approve and arm.** Arming, with your unlock key, lets the scheduled job send
+   exactly the orders you approved after the next US market open.
+
+After that the job places the orders, retries what did not fill, and sends one summary
+a day while anything is in flight. Data collection and alerts run daily on their own.
+
+With a Telegram bot configured ([setup](docs/SETUP.md#7-telegram)) your phone gets an
+SOS when a rule is breached or a job breaks, a digest every morning, and the report
+summary when it is ready.
+
 ## Safety
 
 - Only suggestions you approved can execute, and approvals expire after 7 days.
-- Paper accounts by default. Live trading needs an explicit opt-in, a typed
-  confirmation, and optionally a timed unlock key.
+- Paper accounts by default. Live trading needs an explicit opt-in and your
+  confirmation: typed at the terminal, or given in advance by arming the reviewed
+  batch with your unlock key. An approval made after arming is not sent until you arm
+  again.
 - No shorting, no margin, per-order and per-day dollar caps, a ticker whitelist.
 - Order placement is off until you set `MOI_IBKR__READONLY=false`.
 - The dashboard serves this machine only.
@@ -64,7 +83,9 @@ Broker, API keys and scheduling: [docs/SETUP.md](docs/SETUP.md).
 | `moi risk` | Drawdown, concentration, stops, and whether re-entry is allowed |
 | `moi swan` | What is moving each category right now |
 | `moi learn` | How past claims turned out, and which rules are passing |
-| `moi execute` | Place approved orders |
+| `moi schedule install` | Install the weekly routine's scheduled jobs |
+| `moi arm` / `moi disarm` | Let the scheduled job send the approved orders, or withdraw that |
+| `moi execute` | Place approved orders yourself, with a typed confirmation |
 | `moi watch` | Urgent alerts: stops hit, drawdown, big moves, a blind account |
 | `moi kill on\|off` | Kill switch |
 

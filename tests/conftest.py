@@ -16,3 +16,26 @@ def db(tmp_path: Path) -> duckdb.DuckDBPyConnection:
     con = connect(db_path=tmp_path / "test.duckdb")
     yield con
     con.close()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill switch, unlock window and armed batch live in files: never touch the real ones."""
+    from moi.execute import arming, executor
+
+    monkeypatch.setattr(executor, "KILL_FILE", tmp_path / "KILL")
+    monkeypatch.setattr(executor, "UNLOCK_FILE", tmp_path / "UNLOCK")
+    monkeypatch.setattr(arming, "ARMED_FILE", tmp_path / "ARMED")
+
+    from moi.report import notify, telegram
+    from moi.schedule import health
+
+    monkeypatch.setattr(notify, "OUTBOX", tmp_path / "outbox.jsonl")
+    monkeypatch.setattr(notify, "ALERT_LOG", tmp_path / "alerts.log")
+    monkeypatch.setattr(health, "STATE_FILE", tmp_path / "job_health.json")
+
+    def no_network(url: str, **_: object) -> None:
+        raise AssertionError("tests never reach Telegram")
+
+    monkeypatch.setattr(telegram, "_transport", no_network)
+    monkeypatch.setattr(notify, "BANNERS", False)

@@ -55,7 +55,8 @@ def _health_row() -> None:
             q(
                 """SELECT count(*) AS n FROM suggestions s WHERE s.status = 'APPROVED'
                    AND NOT EXISTS (SELECT 1 FROM orders o
-                                   WHERE o.suggestion_id = s.id AND o.status != 'error')"""
+                                   WHERE o.suggestion_id = s.id
+                                     AND o.status NOT IN ('error', 'expired'))"""
             )["n"][0]
         )
         snap = q("SELECT max(taken_at) AS t FROM portfolio_snapshots")["t"][0]

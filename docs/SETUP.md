@@ -23,7 +23,7 @@ Edit `.env`:
 | `MOI_FRED_API_KEY` | recommended | macro series — free at fred.stlouisfed.org |
 | `MOI_QUIVER_API_KEY` | optional (paid) | congressional trades |
 | `MOI_IBKR__PORT` | if not default | 7496 TWS live · 7497 TWS paper · 4001/4002 Gateway |
-| `MOI_TELEGRAM_BOT_TOKEN` / `MOI_TELEGRAM_CHAT_ID` | optional | urgent alerts |
+| `MOI_TELEGRAM_BOT_TOKEN` / `MOI_TELEGRAM_CHAT_ID` | recommended | alerts, daily digest, weekly summary on your phone ([setup](#7-telegram)) |
 | `MOI_IBKR__READONLY` | default true | while true, `moi execute` refuses every order; set to `false` once you want moi to place approved orders |
 | `MOI_ALLOW_LIVE` | opt-in, default false | lets `moi execute` trade a live (`U…`) account; per-order/daily caps still apply |
 | `MOI_TRADING_UNLOCK_KEY` | recommended for live | arming rail: live execution requires `moi unlock` (or the dashboard unlock), opening a 60-min window — generate with `openssl rand -hex 24` |
@@ -52,13 +52,13 @@ skips a run rather than store misparsed evidence.
 ### Trading outside moi (IB portal)
 
 You can trade directly in the IB portal / TWS — the decision journal follows
-silently. The nightly job snapshots the account (when TWS/Gateway is reachable),
+silently. The daily job snapshots the account (when TWS/Gateway is reachable),
 diffs consecutive snapshots, and records any change moi's own orders don't explain
 (`moi collect broker` runs it on demand). Detected moves are matched to a recent
 APPROVED suggestion when one exists; otherwise they're tracked as UNADVISED and
 marked to market vs SPY just like queue decisions. Practical notes:
 
-- Leave TWS or IB Gateway running at the nightly collect (22:00) so snapshots land
+- Leave TWS or IB Gateway running at the daily collect so snapshots land
   daily; with daily snapshots the detection date ≈ the trade date. After a gap the
   next snapshot still catches everything — the window is just wider and the
   mark-to-market baseline is the detection date, not the (unknown) trade date.
@@ -102,10 +102,11 @@ Notes:
   automatically) and self-repairs after splits/dividend restatements by comparing the
   refetch overlap and re-pulling a diverged ticker's full history. `--full` remains
   for a complete rebuild.
-- **Executing live orders:** `moi execute` prints the whole batch and asks for typed
-  confirmation on a live account; with `MOI_TRADING_UNLOCK_KEY` set, you must also
+- **Executing live orders by hand:** `moi execute` prints the whole batch and asks for
+  typed confirmation on a live account; with `MOI_TRADING_UNLOCK_KEY` set, you must also
   `moi unlock` (or use the dashboard sidebar) first — the window auto-relocks after
-  60 minutes. `moi kill on` (or `data/KILL`) blocks everything regardless.
+  60 minutes. `moi kill on` (or `data/KILL`) blocks everything regardless. To have
+  approved orders sent for you instead, see [the weekly routine](#6-the-weekly-routine-macos-launchd).
 - The dashboard has no login and can approve suggestions. It listens on `127.0.0.1`
   only; `moi dashboard --host 0.0.0.0` opens it to your network, at your own risk.
 - Streamlit's first launch asks for an email on stdin; this repo's setup writes
@@ -127,7 +128,7 @@ Notes:
 - Set `policy_start` in `config/risk.yaml` to the day you adopt the rules. The drawdown
   is measured from the highest account value since then (at most 12 months back).
 - White Swan labels news with a small Claude model through your Claude login (the
-  Agent SDK). The nightly job labels only new stories. To label the stored history
+  Agent SDK). The daily job labels only new stories. To label the stored history
   once, run `moi swan --backfill`; `moi swan --history 26` then rebuilds the weekly
   record, marked as backfilled.
 - `moi swan --study` checks every driver-to-category edge against what happened next.
@@ -137,43 +138,85 @@ Notes:
   `- {date: 2027-01-15, amount: -15000}`. Without it a withdrawal looks like a loss and
   can engage the drawdown ladder.
 - Alerts always go to `data/alerts.log` and, on macOS, a desktop banner. Telegram is
-  used as well when its two variables are set.
+  used as well when its two variables are set ([setup](#7-telegram)).
 
-## 6. Scheduling (macOS launchd)
+## 6. The weekly routine (macOS launchd)
 
-Nightly data refresh — `~/Library/LaunchAgents/com.moi.collect.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>com.moi.collect</string>
-  <key>ProgramArguments</key><array>
-    <string>/bin/zsh</string><string>-lc</string>
-    <string>cd ~/Projects/my-own-investor && conda run -n my-own-investor moi collect all >> data/collect.log 2>&1</string>
-  </array>
-  <key>StartCalendarInterval</key><dict>
-    <key>Hour</key><integer>22</integer><key>Minute</key><integer>0</integer>
-  </dict>
-</dict></plist>
+```bash
+moi schedule install     # write and load the jobs; run again after changing settings
+moi schedule status
+moi schedule remove
 ```
 
-Weekly report — same pattern as `com.moi.weekly.plist` with
-`moi weekly --collect >> data/weekly.log 2>&1` and:
+This installs four user agents in `~/Library/LaunchAgents`:
 
-```xml
-<key>StartCalendarInterval</key><dict>
-  <key>Weekday</key><integer>6</integer>
-  <key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer>
-</dict>
-```
+| Job | When (local time) | Log |
+|---|---|---|
+| `com.moi.collect` | daily 06:30 | `data/collect.log` |
+| `com.moi.weekly` | hourly on `weekly_day` and the next morning | `data/weekly.log` |
+| `com.moi.trade` | every hour at :40 | `data/trade.log` |
+| `com.moi.dashboard` | always running, `http://127.0.0.1:8501` | `data/dashboard.log` |
 
-The nightly job also labels new stories, logs White Swan states, scores due predictions
-and runs the urgent checks (`moi watch`), so no separate watcher job is needed.
-Load each with `launchctl load ~/Library/LaunchAgents/<name>.plist`.
+`weekly_day`, `arm_days` and `dashboard_port` are in `config/settings.yaml`.
 
-## 7. Development
+Your week:
+
+1. On the sitting day, log in to TWS. If you forget, a notification asks once.
+2. When the report is ready a notification arrives and the approval page opens.
+   Approve (one by one, or **Approve all**), then **Arm** with your unlock key.
+3. Nothing else. Orders go out after the next US open, are retried daily until the
+   armed batch lapses, and a summary arrives after each close with activity.
+
+One-time setup for unattended orders:
+
+- `.env`: `MOI_IBKR__READONLY=false`, `MOI_ALLOW_LIVE=true` for a live account, and
+  `MOI_TRADING_UNLOCK_KEY` so that arming needs a secret. Run `moi schedule install`
+  afterwards so the dashboard picks the change up.
+- TWS, *Global Configuration → Lock and Exit*: choose **Auto restart**, so the session
+  survives the week. IBKR still asks for a full login after its weekly reset; that
+  login is step 1.
+- TWS, *Global Configuration → API → Settings*: **Read-Only API** unchecked.
+- Keep the Mac awake and logged in. A job missed during sleep runs on wake.
+
+Stopping things: **Revoke** on the approval page removes one order, `moi disarm`
+withdraws the batch, `moi kill on` blocks everything, `moi schedule remove` uninstalls.
+
+Notifications always go to `data/alerts.log` and a desktop banner; Telegram is added
+when its token is set.
+
+## 7. Telegram
+
+1. In Telegram, talk to **@BotFather**, send `/newbot`, and copy the token it gives you.
+2. Open your new bot and press **Start** (a bot cannot write to you first).
+3. Find your chat id: message **@userinfobot**, or reuse the id you use for another bot
+   of yours. In a private chat it is your own user id, the same for every bot.
+4. Put both in `.env` as `MOI_TELEGRAM_BOT_TOKEN` and `MOI_TELEGRAM_CHAT_ID`.
+5. `moi notify test` sends a test message. `moi notify digest` shows today's digest
+   without sending it; add `--send` to deliver it.
+
+What arrives:
+
+| Message | When | Rings |
+|---|---|---|
+| 🆘 SOS | a stop or the drawdown ladder, an order whose fate is unknown, armed orders that could not be sent, a scheduled job that stopped working | always |
+| ⚠️ Notice | TWS login needed, suggestions not approved or armed, big moves, stale data | yes |
+| ✅ Done | orders placed, a failed job working again | yes |
+| 📈 Daily digest | each morning after the collection: account against the market, drawdown and ladder, movers, orders, what needs you, data health | silent |
+| The week | in the digest on the day before the sitting: the week against the market, orders, claims scored | silent |
+| 📋 Report ready | when the weekly report is built: its summary, the proposed actions, the risk position | yes |
+| After the close | on a day orders were sent or are still waiting | yes |
+
+Settings in `config/settings.yaml`: `daily_digest`, `notify_amounts` (dollar amounts are
+left out unless this is true), `notify_attach_report` (also upload the weekly HTML
+report).
+
+A failing job alerts once, stays quiet while it keeps failing, and says when it works
+again. A message that could not be delivered is kept in `data/outbox.jsonl` and sent by
+the next hourly run, marked as delayed. The bot only sends: it reads no messages and
+takes no commands. Bot chats are not end-to-end encrypted, which is why amounts and the
+full report are off by default.
+
+## 8. Development
 
 ```bash
 ruff check . && ruff format --check .   # lint / format

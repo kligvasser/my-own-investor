@@ -24,6 +24,8 @@ log = get_logger(__name__)
 
 MOVE_THRESHOLD = 0.12  # daily move that warrants an alert
 RESEND_AFTER = timedelta(days=3)  # cool-down before an identical alert repeats
+# Alerts that need the owner now and always ring; the rest go out together as notices.
+SOS_KINDS = frozenset({"risk", "stuck_order", "watch_error"})
 
 
 @dataclass(frozen=True)
@@ -117,7 +119,8 @@ def execution_alerts(con: duckdb.DuckDBPyConnection) -> list[Alert]:
                FROM suggestions s WHERE s.status = 'APPROVED'
                  AND s.decided_at < current_timestamp - INTERVAL 3 DAY
                  AND NOT EXISTS (SELECT 1 FROM orders o
-                                 WHERE o.suggestion_id = s.id AND o.status != 'error')"""
+                                 WHERE o.suggestion_id = s.id
+                                   AND o.status NOT IN ('error', 'expired'))"""
         ).fetchall()
     ]
     return alerts
@@ -343,8 +346,15 @@ def run_watch(con: duckdb.DuckDBPyConnection) -> list[Alert]:
     if alerts:
         from moi.report.notify import send
 
-        body = "moi urgent alerts:\n" + "\n".join(f"• {a.message}" for a in alerts)
-        send(body)
+        urgent = [a for a in alerts if a.kind in SOS_KINDS]
+        notices = [a for a in alerts if a.kind not in SOS_KINDS]
+        if urgent:
+            send(
+                "moi urgent alerts:\n" + "\n".join(f"• {a.message}" for a in urgent),
+                level="sos",
+            )
+        if notices:
+            send("moi notices:\n" + "\n".join(f"• {a.message}" for a in notices), level="warn")
         for a in alerts:
             log.warning("urgent_alert", kind=a.kind, message=a.message)
     else:

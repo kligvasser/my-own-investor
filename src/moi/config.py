@@ -114,6 +114,10 @@ class Settings(BaseSettings):
     fred_api_key: str | None = None
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
+    # What goes to Telegram (report/notify.py, report/digest.py).
+    daily_digest: bool = True  # one message each morning after the collection
+    notify_amounts: bool = False  # include dollar amounts; percentages only when false
+    notify_attach_report: bool = False  # also upload the weekly HTML report
 
     # Price backfill window in years.
     price_history_years: int = 3
@@ -127,6 +131,14 @@ class Settings(BaseSettings):
     # dashboard unlock) with this key, opening a timed window. Secret — .env only.
     trading_unlock_key: str | None = None
     trading_unlock_minutes: int = 60
+    # Arming (`moi arm`, or the approval page): how long an armed batch of approved
+    # orders may be sent unattended before it lapses.
+    arm_days: int = 5
+
+    # The weekly sitting: the day the report is built and reviewed (it waits for the
+    # broker login), and where the always-on dashboard listens.
+    weekly_day: str = "sunday"
+    dashboard_port: int = 8501
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:

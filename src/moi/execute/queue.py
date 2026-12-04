@@ -26,7 +26,7 @@ def decide(con: duckdb.DuckDBPyConnection, suggestion_id: str, decision: str) ->
         return False
     if row[0] == "APPROVED" and decision == "REJECTED":
         has_order = con.execute(
-            "SELECT 1 FROM orders WHERE suggestion_id = ? AND status != 'error'",
+            "SELECT 1 FROM orders WHERE suggestion_id = ? AND status NOT IN ('error', 'expired')",
             [suggestion_id],
         ).fetchone()
         if has_order:
@@ -41,6 +41,15 @@ def decide(con: duckdb.DuckDBPyConnection, suggestion_id: str, decision: str) ->
     return True
 
 
+def approve_all(con: duckdb.DuckDBPyConnection) -> int:
+    """Approve every suggestion still PENDING; returns how many."""
+    ids = [
+        str(i)
+        for (i,) in con.execute("SELECT id FROM suggestions WHERE status = 'PENDING'").fetchall()
+    ]
+    return sum(decide(con, i, "APPROVED") for i in ids)
+
+
 def pending(con: duckdb.DuckDBPyConnection) -> list[tuple[Any, ...]]:
     return con.execute(
         """SELECT id, week_end, action, ticker, current_weight, target_weight,
@@ -50,14 +59,18 @@ def pending(con: duckdb.DuckDBPyConnection) -> list[tuple[Any, ...]]:
 
 
 def approved_unexecuted(con: duckdb.DuckDBPyConnection) -> list[tuple[Any, ...]]:
-    """Approved suggestions with no non-error order yet — the executor's work list."""
+    """Approved suggestions with no live or filled order — the executor's work list.
+
+    An order that failed before it was sent (``error``) or lapsed unfilled at the close
+    (``expired``) leaves its suggestion on the list.
+    """
     return con.execute(
         """SELECT s.id, s.ticker, s.action, s.current_weight, s.target_weight
            FROM suggestions s
            WHERE s.status = 'APPROVED'
              AND NOT EXISTS (
                  SELECT 1 FROM orders o
-                 WHERE o.suggestion_id = s.id AND o.status != 'error'
+                 WHERE o.suggestion_id = s.id AND o.status NOT IN ('error', 'expired')
              )
            ORDER BY s.created_at"""
     ).fetchall()

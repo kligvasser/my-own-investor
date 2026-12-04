@@ -25,6 +25,8 @@ import pandas as pd
 
 from moi.config import ROOT
 from moi.core.rotation import CorePlan, core_plan, core_targets, render_core
+from moi.db import set_control
+from moi.execute.arming import disarm
 from moi.features.store import build_features
 from moi.ingest.moves import detect_external_moves, match_moves_to_suggestions
 from moi.ingest.quality import check_freshness
@@ -34,6 +36,7 @@ from moi.logging import get_logger
 from moi.ml.composite import latest_scores
 from moi.ml.portfolio import TargetPortfolio, build_portfolio
 from moi.report.decisions import decisions_digest
+from moi.report.digest import SUMMARY_KEY
 from moi.report.digests import (
     holdings_digest,
     news_digest,
@@ -54,6 +57,7 @@ from moi.report.suggestions import (
 )
 from moi.risk.engine import RiskReport, apply_policy, assess
 from moi.risk.engine import render as render_risk
+from moi.schedule.sitting import READY_KEY, BrokerUnavailable, mark
 from moi.swan.state import SwanReport, assess_swan, log_states, render_swan
 
 log = get_logger(__name__)
@@ -222,8 +226,14 @@ def run_weekly(
     with_llm: bool = True,
     top_n: int = 12,
     collect: bool = False,
+    require_broker: bool = False,
 ) -> Path:
-    """Execute the full weekly pipeline; returns the path of the written report."""
+    """Execute the full weekly pipeline; returns the path of the written report.
+
+    ``require_broker`` is for the scheduled sitting: when the account cannot be read it
+    raises ``BrokerUnavailable`` before any agent runs, instead of writing a report that
+    queues nothing.
+    """
     if collect:
         from moi.ingest.runner import collect_everything
 
@@ -233,6 +243,8 @@ def run_weekly(
     build_features(con)
 
     plan = plan_week(con, top_n=top_n)
+    if require_broker and not plan.positions_known:
+        raise BrokerUnavailable("the broker did not return the account's positions")
     risk_txt = render_risk(plan.risk)
     core_txt = render_core(plan.core, plan.etf_target)
     swan_txt = render_swan(plan.swan) if plan.swan is not None else ""
@@ -272,6 +284,10 @@ def run_weekly(
     # for whatever changed since the broker was last reachable.
     if plan.positions_known:
         store_suggestions(con, plan.week, plan.actions)
+        # Approvals behind an armed batch were just voided by the new run.
+        disarm()
+        mark(con, READY_KEY)
+        set_control(con, SUMMARY_KEY, narrative.summary)
     else:
         log.warning("suggestions_not_stored", reason="broker unreachable (stale book)")
 

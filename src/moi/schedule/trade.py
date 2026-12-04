@@ -1,0 +1,199 @@
+"""Sending armed orders unattended: ``moi execute --armed``, run every hour by launchd.
+
+Each run looks at the New York clock and does one of three things:
+
+- **open** (09:35 to 15:50 ET, Monday to Friday): reconcile earlier orders, then send
+  whatever is left of the armed batch. A buy that is waiting for cash from a sell goes
+  out an hour later, once the sell has filled.
+- **after** (16:00 to 20:00 ET): reconcile, put orders that lapsed unfilled back on the
+  list for tomorrow, and send one summary of the day.
+- **closed**: nothing, without touching the database or the broker.
+
+The run places nothing the owner did not approve and arm (``execute/arming.py``), and
+every executor rail applies to every order. US market holidays are not known here: a
+one-day order sent on a holiday simply waits for the next session.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+import duckdb
+
+from moi.config import get_settings
+from moi.db import get_control, set_control
+from moi.execute.arming import Armed, armable, armed_batch
+from moi.execute.executor import NOTHING_ARMED, SafetyError, execute_approved, sync_fills
+from moi.logging import get_logger
+from moi.report.notify import send, send_once
+from moi.schedule.sitting import READY_KEY
+
+log = get_logger(__name__)
+
+NEW_YORK = ZoneInfo("America/New_York")
+FIRST_ORDER = time(9, 35)  # a few minutes after the open: the opening auction is over
+LAST_ORDER = time(15, 50)
+CLOSE = time(16, 0)
+WRAP_UP_UNTIL = time(20, 0)
+
+REMIND_WITHIN = timedelta(days=5)  # a report older than this is last week's business
+REFUSALS_KEY = "trade_refusals"  # the latest run's refusals, for the day's summary
+PROBLEM = ("UNKNOWN", "ERROR", "HALTED")
+
+
+def _new_york(now: datetime | None) -> datetime:
+    return (now or datetime.now(NEW_YORK)).astimezone(NEW_YORK)
+
+
+def market_phase(now: datetime | None = None) -> str:
+    """'open', 'after' or 'closed', by the New York clock (holidays not considered)."""
+    ny = _new_york(now)
+    if ny.weekday() >= 5:
+        return "closed"
+    if FIRST_ORDER <= ny.time() < LAST_ORDER:
+        return "open"
+    if CLOSE <= ny.time() < WRAP_UP_UNTIL:
+        return "after"
+    return "closed"
+
+
+def last_close(now: datetime | None = None) -> datetime:
+    """The most recent regular close, as a naive local time (how orders are stamped)."""
+    ny = _new_york(now)
+    close = ny.replace(hour=CLOSE.hour, minute=0, second=0, microsecond=0)
+    if ny < close:
+        close -= timedelta(days=1)
+    while close.weekday() >= 5:
+        close -= timedelta(days=1)
+    return close.astimezone().replace(tzinfo=None)
+
+
+def queue_url() -> str:
+    return f"http://127.0.0.1:{get_settings().dashboard_port}/queue"
+
+
+def _open_orders(con: duckdb.DuckDBPyConnection) -> int:
+    row = con.execute(
+        "SELECT count(*) FROM orders WHERE status IN ('submitted', 'unknown')"
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def _reconcile(con: duckdb.DuckDBPyConnection, batch: Armed | None, now: datetime | None) -> None:
+    if not _open_orders(con):
+        return
+    try:
+        lines = sync_fills(con, retry=batch.ids if batch else (), session_end=last_close(now))
+    except ConnectionError:
+        log.warning("trade_sync_skipped", reason="broker unreachable")
+        return
+    for line in lines:
+        log.info("trade_sync", line=line)
+
+
+def _nudge_unarmed(con: duckdb.DuckDBPyConnection) -> None:
+    """Once a week: the market is open and this week's suggestions were never armed.
+
+    Only after a report from the last few days: an old queue is not worth a reminder.
+    """
+    raw = get_control(con, READY_KEY)
+    try:
+        ready_at = datetime.fromisoformat(raw) if raw else None
+    except ValueError:
+        ready_at = None
+    if ready_at is None or datetime.now() - ready_at > REMIND_WITHIN:
+        return
+    row = con.execute("SELECT count(*) FROM suggestions WHERE status = 'PENDING'").fetchone()
+    pending = int(row[0]) if row else 0
+    approved = len(armable(con))
+    if not pending and not approved:
+        return
+    parts = []
+    if pending:
+        parts.append(f"{pending} waiting for your decision")
+    if approved:
+        parts.append(f"{approved} approved but not armed")
+    send_once(
+        con,
+        "unarmed",
+        "moi weekly routine:\n"
+        f"• Nothing is being sent this week: {', '.join(parts)}. Review at {queue_url()}",
+        within=timedelta(days=6),
+        level="warn",
+    )
+
+
+def _send_armed(con: duckdb.DuckDBPyConnection) -> list[str]:
+    try:
+        lines = execute_approved(con, armed=True)
+    except (SafetyError, ConnectionError) as exc:
+        # The whole batch is held up (kill switch, broker down, placement off): say so
+        # once a day, not once an hour.
+        log.warning("armed_run_blocked", reason=str(exc)[:200])
+        send_once(
+            con,
+            f"blocked:{datetime.now():%Y-%m-%d}",
+            f"moi weekly routine:\n• Armed orders were not sent: {exc}",
+            within=timedelta(hours=20),
+            level="sos",
+        )
+        return []
+    lines = [line for line in lines if line != NOTHING_ARMED]
+    refused = [line for line in lines if line.startswith("REFUSED")]
+    set_control(con, REFUSALS_KEY, json.dumps(refused))
+    sent = [line for line in lines if line.startswith("SUBMITTED")]
+    problems = [line for line in lines if line.startswith(PROBLEM)]
+    if sent or problems:
+        body = [f"moi placed {len(sent)} order(s):"] if sent else ["moi order problem:"]
+        body += [f"• {line}" for line in sent + problems]
+        if refused:
+            body.append(f"• {len(refused)} more waiting (retried every hour)")
+        send("\n".join(body), level="sos" if problems else "ok")
+    return lines
+
+
+def _day_summary(con: duckdb.DuckDBPyConnection, batch: Armed | None, now: datetime | None) -> None:
+    """One message after the close, on a day something was sent or is still waiting."""
+    ny = _new_york(now)
+    session_start = (
+        ny.replace(hour=0, minute=0, second=0, microsecond=0).astimezone().replace(tzinfo=None)
+    )
+    counts = {
+        str(status): int(n)
+        for status, n in con.execute(
+            "SELECT status, count(*) FROM orders WHERE created_at >= ? GROUP BY status",
+            [session_start],
+        ).fetchall()
+    }
+    waiting = [row for row in armable(con) if batch is not None and row[0] in batch.ids]
+    if not counts and not waiting:
+        return
+    lines = [f"moi after the close ({ny:%a %d %b}):"]
+    if counts:
+        sent = sum(counts.values())
+        detail = ", ".join(f"{n} {status}" for status, n in sorted(counts.items()))
+        lines.append(f"• {sent} order(s) sent today: {detail}")
+    if waiting:
+        names = ", ".join(f"{action} {ticker}" for _sid, ticker, action, _tw in waiting)
+        lines.append(f"• Still to send, retried at the next open: {names}")
+        reasons = json.loads(get_control(con, REFUSALS_KEY) or "[]")
+        lines += [f"• {reason}" for reason in reasons[:5]]
+    send_once(con, f"summary:{ny:%Y-%m-%d}", "\n".join(lines), within=timedelta(hours=20))
+
+
+def run_armed(con: duckdb.DuckDBPyConnection, now: datetime | None = None) -> list[str]:
+    """One scheduled run. Returns the executor's lines (empty when nothing was tried)."""
+    phase = market_phase(now)
+    if phase == "closed":
+        return []
+    batch = armed_batch()
+    _reconcile(con, batch, now)
+    if phase == "after":
+        _day_summary(con, batch, now)
+        return []
+    if batch is None:
+        _nudge_unarmed(con)
+        return []
+    return _send_armed(con)

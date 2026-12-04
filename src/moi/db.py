@@ -117,3 +117,18 @@ def connect(
     if not read_only:
         migrate(con)
     return con
+
+
+def get_control(con: duckdb.DuckDBPyConnection, key: str) -> str | None:
+    """A value from the ``controls`` key/value table, or None."""
+    row = con.execute("SELECT value FROM controls WHERE key = ?", [key]).fetchone()
+    return str(row[0]) if row else None
+
+
+def set_control(con: duckdb.DuckDBPyConnection, key: str, value: str) -> None:
+    from datetime import datetime
+
+    con.execute(
+        "INSERT OR REPLACE INTO controls (key, value, updated_at) VALUES (?, ?, ?)",
+        [key, value, datetime.now()],
+    )

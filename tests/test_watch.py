@@ -92,7 +92,7 @@ def test_one_broken_check_does_not_silence_the_others(db, monkeypatch) -> None:
     from moi.report import notify
 
     sent: list[str] = []
-    monkeypatch.setattr(notify, "send", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(notify, "send", lambda text, **_: sent.append(text) or True)
 
     def broken(con) -> list[watch.Alert]:
         raise ValueError("swan.yaml: unknown key")

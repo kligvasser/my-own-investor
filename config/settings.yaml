@@ -12,6 +12,17 @@ ibkr:
   client_id: 17
   readonly: true    # moi refuses to place any order while true (MOI_IBKR__READONLY=false to trade)
 
+# The weekly routine (`moi schedule install`): the report is built on this day once the
+# broker is logged in; approved and armed orders go out after the next US market open.
+weekly_day: sunday
+arm_days: 5          # an armed batch lapses after this many days
+dashboard_port: 8501
+
+# Telegram (needs MOI_TELEGRAM_BOT_TOKEN and MOI_TELEGRAM_CHAT_ID in .env).
+daily_digest: true           # one message each morning after the collection
+notify_amounts: false        # true adds dollar amounts; false keeps to percentages
+notify_attach_report: false  # true also uploads the weekly HTML report to the chat
+
 # Community-sentiment collector (`moi collect social`) — shells out to a pinned
 # checkout of the last30days research engine (Reddit/HN/StockTwits/GitHub, keyless).
 # Install: git clone --branch v3.19.0 --depth 1 \

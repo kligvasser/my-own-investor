@@ -58,10 +58,21 @@ def approval_queue() -> None:
         net_liq = float(snap.iloc[0, 0])
 
     if rows.empty:
-        st.success("Queue is empty.")
+        st.success("Nothing waiting for a decision.")
     else:
         week = rows["week_end"].iloc[0]
-        st.caption(f"{len(rows)} pending · week ending {week}")
+        head, button = st.columns([4, 1])
+        head.caption(f"{len(rows)} pending · week ending {week}")
+        with button:
+            if st.button(f"Approve all {len(rows)}", key="approve_all", width="stretch"):
+                from moi.execute.queue import approve_all
+
+                try:
+                    execute_write(lambda con: approve_all(con))
+                except DBBusy:
+                    st.warning("Database busy (job running) — try again in a moment.")
+                else:
+                    st.rerun()
 
     for _, r in rows.iterrows():
         with st.container(border=True):
@@ -87,24 +98,91 @@ def approval_queue() -> None:
                 _decide_button("❌ Reject", f"r{sid}", sid, "REJECTED")
                 _decide_button("💤 Snooze", f"s{sid}", sid, "SNOOZED")
 
-    ready = q(
-        """SELECT id, action, ticker, target_weight FROM suggestions s
-           WHERE s.status = 'APPROVED'
-           AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.suggestion_id = s.id
-                           AND o.status != 'error')
-           ORDER BY decided_at DESC"""
-    )
-    if not ready.empty:
-        st.warning(
-            f"{len(ready)} approved suggestion(s) awaiting `moi execute` (run from terminal). "
-            "Revocable until an order is sent:"
+    _ready_to_send(net_liq)
+    _sent_orders()
+
+
+def _ready_to_send(net_liq: float | None) -> None:
+    """Approved suggestions, and the one step that lets them go out: arming."""
+    from moi.execute.arming import armable, armed_batch
+
+    with read_connection() as con:
+        ready = armable(con)
+    if not ready:
+        return
+    batch = armed_batch()
+    armed_ids = set(batch.ids) if batch else set()
+    late = [sid for sid, *_ in ready if sid not in armed_ids]
+
+    st.subheader("Approved")
+    for sid, ticker, action, tw in ready:
+        c1, c2 = st.columns([4, 1])
+        target = f" → {tw:.1%}" if tw is not None and pd.notna(tw) else ""
+        state = "armed" if sid in armed_ids else "not armed"
+        c1.markdown(f"**{action} {ticker}**{target} · {state}")
+        with c2:
+            _decide_button("↩ Revoke", f"rev{sid}", sid, "REJECTED")
+
+    if batch and not late:
+        st.success(
+            f"Armed until {batch.expires_at:%a %d %b %H:%M}. These orders are sent after the "
+            "next US market open and retried each day until then. Nothing more to do."
         )
-        for _, r in ready.iterrows():
-            c1, c2 = st.columns([4, 1])
-            tw = f" → {r['target_weight']:.1%}" if pd.notna(r["target_weight"]) else ""
-            c1.markdown(f"**{r['action']} {r['ticker']}**{tw}")
-            with c2:
-                _decide_button("↩ Revoke", f"rev{r['id']}", r["id"], "REJECTED")
+        if st.button("Disarm", key="disarm"):
+            from moi.execute.arming import disarm
+
+            disarm()
+            st.rerun()
+        return
+    if batch:
+        st.warning(f"{len(late)} approved after you armed. Arm again to include them.")
+    _arm_form(len(ready))
+
+
+def _arm_form(count: int) -> None:
+    from moi.config import get_settings
+    from moi.execute.arming import arm
+    from moi.execute.executor import SafetyError
+
+    needs_key = bool(get_settings().trading_unlock_key)
+    with st.form("arm"):
+        st.caption(
+            "Arming lets the scheduled job send exactly these orders after the next US "
+            "market open, with no further confirmation. Caps, the kill switch and the "
+            "other safety rules still apply to each order."
+        )
+        key = st.text_input("Unlock key", type="password") if needs_key else None
+        if st.form_submit_button(f"Arm {count} order(s)", type="primary"):
+            try:
+                with read_connection() as con:
+                    arm(con, key)
+            except SafetyError as exc:
+                st.error(str(exc))
+            else:
+                st.rerun()
+
+
+def _sent_orders() -> None:
+    """Orders from the last ten days, so one look shows what the routine did."""
+    orders = q(
+        """SELECT created_at AS sent, side, quantity, ticker, limit_price AS "limit",
+                  status, fill_price AS fill
+           FROM orders WHERE created_at >= current_date - INTERVAL 10 DAY
+           ORDER BY created_at DESC"""
+    )
+    if orders.empty:
+        return
+    st.subheader("Orders sent")
+    st.dataframe(
+        orders,
+        hide_index=True,
+        column_config={
+            "sent": st.column_config.DatetimeColumn("Sent", format="ddd D MMM HH:mm"),
+            "quantity": st.column_config.NumberColumn("Qty", format="%d"),
+            "limit": st.column_config.NumberColumn("Limit", format="%.2f"),
+            "fill": st.column_config.NumberColumn("Fill", format="%.2f"),
+        },
+    )
 
 
 def _decide_button(label: str, widget_key: str, sid: str, decision: str) -> None:

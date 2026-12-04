@@ -14,9 +14,10 @@ Hard rails, enforced in code and tested in tests/test_executor.py:
     5. Kill switch blocks everything — a DB flag OR the data/KILL file sentinel
        (the file works even while another process holds the DB write lock).
     6. Only paper sessions (every managed account DU...) unless settings.allow_live is
-       explicitly true — and live batches additionally require interactive confirmation
-       (moi execute). The order account must be one the broker session manages, and
-       every order names it.
+       explicitly true — and live batches additionally require the owner's confirmation:
+       typed at the terminal (moi execute), or given in advance by arming the reviewed
+       batch (execute/arming.py), which is the only way orders go out unattended. The
+       order account must be one the broker session manages, and every order names it.
     7. ``ibkr.readonly`` (the default) refuses all order placement.
 
 Sizing is computed from LIVE broker state at execution time (held quantity times latest
@@ -32,7 +33,7 @@ the suggestion blocked until ``sync_fills`` resolves the true broker state.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
@@ -48,6 +49,7 @@ SLIPPAGE_GUARD = 0.01  # limit price: last close ±1%
 MAX_PRICE_AGE_DAYS = 7  # refuse to size an order from a close older than this
 MAX_APPROVAL_AGE_DAYS = 7  # refuse approvals older than this (stale thesis/weights)
 KILL_FILE = DATA_DIR / "KILL"
+NOTHING_ARMED = "nothing armed to send"
 
 
 class SafetyError(RuntimeError):
@@ -308,13 +310,24 @@ def journal_order(
     return order_id
 
 
-def sync_fills(con: duckdb.DuckDBPyConnection) -> list[str]:
+def sync_fills(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    retry: Collection[str] = (),
+    session_end: datetime | None = None,
+) -> list[str]:
     """Reconcile journaled orders with IBKR state.
 
     Looks at open orders, this session's trades, AND completed orders (so GTC fills
     from earlier sessions are found). Matches on ``perm_id``, falling back to
     ``ib_order_id`` for orders journaled before their permId was known. Read-only
     against the broker — safe to run any time a gateway is up.
+
+    ``retry`` and ``session_end`` serve the unattended routine, whose orders last one
+    day. An order for a suggestion in ``retry`` that was placed before ``session_end``
+    and is now cancelled lapsed unfilled at the close: it is marked ``expired`` and its
+    suggestion goes back on the work list, to be re-priced at the next open. An order
+    cancelled during its own session was cancelled by hand and stays cancelled.
     """
     from moi.ingest.ibkr import ib_connection
 
@@ -361,6 +374,22 @@ def sync_fills(con: duckdb.DuckDBPyConnection) -> list[str]:
                     [datetime.now(), st.avgFillPrice or None, st.status, order_id],
                 )
                 results.append(f"{ticker}: FILLED @ {st.avgFillPrice}")
+            elif (
+                st.status == "Cancelled"
+                and suggestion_id in retry
+                and session_end is not None
+                and created_at < session_end
+            ):
+                con.execute(
+                    "UPDATE orders SET status = 'expired', detail = ? WHERE order_id = ?",
+                    ["unfilled at the close", order_id],
+                )
+                con.execute(
+                    "UPDATE suggestions SET status = 'APPROVED' "
+                    "WHERE id = ? AND status = 'EXECUTED'",
+                    [suggestion_id],
+                )
+                results.append(f"{ticker}: EXPIRED unfilled — re-priced at the next open")
             elif st.status in ("Cancelled", "ApiCancelled", "Inactive"):
                 con.execute(
                     "UPDATE orders SET status = 'cancelled', detail = ? WHERE order_id = ?",
@@ -406,7 +435,7 @@ def _working_tickers(con: duckdb.DuckDBPyConnection) -> set[str]:
     }
 
 
-def _outdated_suggestions(con: duckdb.DuckDBPyConnection) -> set[str]:
+def outdated_suggestions(con: duckdb.DuckDBPyConnection) -> set[str]:
     """Approved suggestions from before the latest weekly run.
 
     The risk rules bind when a suggestion is created. A later run re-evaluates them
@@ -426,12 +455,18 @@ def _outdated_suggestions(con: duckdb.DuckDBPyConnection) -> set[str]:
 def execute_approved(
     con: duckdb.DuckDBPyConnection,
     confirm: Callable[[str, list[PlannedOrder]], bool] | None = None,
+    *,
+    armed: bool = False,
 ) -> list[str]:
     """Plan every approved-unexecuted suggestion, then submit. Returns summary lines.
 
     Two phases: all orders are planned first (so ``confirm`` — if given — sees the
     complete batch: account + orders + total dollars before anything is sent), then
     placed one by one with a kill-switch re-check before each submission.
+
+    ``armed=True`` is the unattended path: only suggestions in the batch the owner
+    armed are considered, the armed batch stands in for the unlock window, and orders
+    last one day so an unfilled one is re-priced instead of lingering.
     """
     from ib_async import LimitOrder, Stock
 
@@ -440,6 +475,15 @@ def execute_approved(
 
     settings = get_settings()
     work = approved_unexecuted(con)
+    if armed:
+        from moi.execute.arming import armed_batch
+
+        batch = armed_batch()
+        if batch is None:
+            return [NOTHING_ARMED]
+        work = [row for row in work if row[0] in batch.ids]
+        if not work:
+            return [NOTHING_ARMED]
     if not work:
         return ["nothing approved to execute"]
     if kill_switch_on(con):
@@ -460,7 +504,7 @@ def execute_approved(
             raise SafetyError(
                 f"account {account!r} is not a paper account (DU...) and allow_live is false"
             )
-        if not paper and settings.trading_unlock_key:
+        if not paper and settings.trading_unlock_key and not armed:
             until = trading_unlocked_until()
             if until is None:
                 raise SafetyError(
@@ -483,7 +527,7 @@ def execute_approved(
         # delta again. The newest approval wins; an order still working blocks both.
         newest = {ticker: suggestion_id for suggestion_id, ticker, *_ in work}
         working = _working_tickers(con)
-        outdated = _outdated_suggestions(con)
+        outdated = outdated_suggestions(con)
 
         # Phase 1: plan the whole batch (nothing journaled or sent yet). Sells first,
         # so a reader of the confirmation sees what is being raised before what is spent.
@@ -546,7 +590,11 @@ def execute_approved(
             try:
                 contract = Stock(plan.ticker, "SMART", "USD")
                 order = LimitOrder(
-                    plan.side, plan.quantity, plan.limit_price, tif="GTC", account=account
+                    plan.side,
+                    plan.quantity,
+                    plan.limit_price,
+                    tif="DAY" if armed else "GTC",
+                    account=account,
                 )
                 # Conservative: once placeOrder is invoked the order may have reached
                 # the broker even if the call itself raises mid-transmit.
