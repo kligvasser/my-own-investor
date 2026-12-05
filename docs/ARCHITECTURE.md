@@ -44,7 +44,11 @@ ranking ──► risk rules ──► White Swan gate ──► diversified cor
    (`plan_week`); no model is involved.
 6. **The desk** (`desk/`). `prepare` writes a brief (`data/desk/YYYY-Www/brief.md`
    and `brief.json`): the rules' plan, risk, core, White Swan, holdings, the ranking,
-   how the desk's past calls scored, and a map of the database. A Claude agent
+   White Swan's record category by category, how the desk's past calls scored, and a
+   map of the database. Every signal, White Swan included, counts in proportion to
+   its measured record: the desk keeps a signal scoreboard in its notebook, goes with
+   the better record when signals disagree, and records a claim for the path it did
+   not take so the ledger learns which was right. A Claude agent
    (`desk.model`, Fable 5.2 at high effort) works through `desk/instructions.md`: it
    reviews its notebook and past calls, queries the database read-only, runs its own
    tests, and writes `proposals.json`, a target weight per ticker with a thesis, a bear
@@ -104,6 +108,32 @@ says when the cancel happened, and only a cancel at the close counts as lapsed. 
 an armed order, revoke it on the approval page, disarm, or use the kill switch. An
 order TWS has no record of is settled with `moi orders --resolve ORDER_ID`.
 
+### Stops between sittings
+
+Arming covers what was approved at the sitting. A stop that fires on a Tuesday is not
+in that list, so by default it only reports. The owner can give a second, narrower
+advance confirmation: the standing approval (`execute/standing.py`, signed with the
+unlock key like an armed batch, without an expiry).
+
+- The hourly job calls `queue_stop_exits` before it sends. A managed position past its
+  trailing stop gets a `SELL` to zero with `origin = 'stop'`, already approved. The
+  executor's unattended path accepts the armed batch and these, nothing else, and
+  refuses a stop-origin suggestion that is not a full sale. Its limit sits 5% under the
+  last close instead of 1%.
+- Stop exits are outside the weekly cycle: they do not date the latest run and a new
+  report does not void them. The rule is re-read on every run instead, and an exit whose
+  stop no longer holds is withdrawn while no order of its is working.
+- `execute/backstop.py` keeps one GTC trailing stop order per covered position at the
+  broker, `exit.broker_stop` below the high. A stop that fires is journaled as a
+  suggestion and a filled order, so the decision journal, the outside-trade detector
+  and the 28-day lockout all see it as moi's own sale.
+- Two sell orders on one position could sell it twice. So no backstop is placed for a
+  position whose exit is working, the executor cancels a ticker's backstop immediately
+  before it sells and holds the sale if the broker does not confirm, and a trailing
+  stop found at the broker that moi did not journal is left alone and not doubled.
+- The broker lets only the API client that placed an order cancel it, so all backstop
+  calls connect under one fixed client id.
+
 ## The rules
 
 | Rule | Setting | What it does |
@@ -112,11 +142,11 @@ order TWS has no record of is settled with `moi orders --resolve ORDER_ID`.
 | Cluster cap | 30%, look-through | A theme counts whether it is held as stocks or as an ETF (a broad ETF counts in part). |
 | Stock sleeve cap | 30% | All single stocks together. |
 | Position cap | 5% | One stock. |
-| Trailing stop | 20% from the high since entry | Forces an exit; a name a stop sold cannot be re-bought for 28 days. Other sales (rotation, trims, sales by hand) lock nothing. |
+| Trailing stop | 20% from the high since entry | Forces an exit; a name a stop sold cannot be re-bought for 28 days. Other sales (rotation, trims, sales by hand) lock nothing. Under the standing approval the exit goes out at the next open, and a 25% trailing stop order rests at the broker. |
 | Trend gate | 50 and 200-day averages, 2% band, 5 confirming days | Says when re-entry into a theme is allowed: one third above the fast average, the rest above the slow one. Closed until prices open it; a closed gate exits the stock sleeve. Never adds to a loser. |
 | Stale prices | no close in 7 days | A stale theme proxy reads as *unknown*, not closed: the sleeve is held, no buys and no exits. A holding with stale prices gets no stop. Both are reported. |
 | Blind account | snapshot older than 3 days | Reported as blind, never as empty. Nothing is queued. |
-| Core rotation | top 5 of 17 ETFs, 3/6/12-month momentum | A pick must be above its 10-month average, else the slot holds T-bills. Entries are staged 5% a week. A 3% cash buffer is always kept. |
+| Core rotation | top 5 of 17 ETFs, 3/6/12-month momentum | A pick must be above its 10-month average, else the slot holds T-bills. Entries are staged 5% a week. A 3% cash buffer is always kept; T-bills hold all other idle money. |
 
 Everything is sized against the whole account. Holdings the system does not manage
 (a benchmark ETF, a stock outside the universe) still use up cluster room, exposure
@@ -127,8 +157,19 @@ dropped from the universe is still managed until it is sold: it keeps its stop.
 Inside a theme's 30%, stocks have the first claim; a theme ETF gets what is left. Under
 the drawdown ladder the exposure budget is filled core first (as held, then this week's
 staged adds) and the theme ETF last, so the concentrated bet is cut before the
-diversified one. T-bills park only money the core is not heading for, so a staged entry
-does not buy T-bills one week to sell them the next.
+diversified one.
+
+T-bills hold everything the week's plan leaves unused beyond the 3% buffer. That
+includes money a staged entry will take over the next weeks, and whatever the desk
+holds back: the T-bills are sold down again as each step is bought. A T-bill purchase
+is the one buy that may exceed `max_order_usd`: it goes out in cap-sized parts, last in
+the batch and only with cash already in the account.
+
+A split reaches the broker's share count before the price history is restated. While
+the stored close of a held share is more than 25% from the broker's own price, no
+order is sized from it and no stop order is placed or cancelled on it; the hourly job
+refetches the prices, and the restated history replaces the stored one. The change in
+share count is not logged as a trade.
 
 The drawdown is measured from `policy_start` in `config/risk.yaml` (the day these rules
 were adopted), not from the account's all-time high: losses taken before the rules

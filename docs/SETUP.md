@@ -180,6 +180,11 @@ Your week:
 3. Nothing else. Orders go out after the next US open, are retried daily until the
    armed batch lapses, and a summary arrives after each close with activity.
 
+To sit down a day or two early, build the report (`moi weekly`, or the desk skill) and
+run `moi weekly --early`. The report already built then stands in for the coming
+sitting day: the routine does not rebuild it, so approvals and the armed batch stay in
+force. It applies to that one week.
+
 One-time setup for unattended orders:
 
 - `.env`: `MOI_IBKR__READONLY=false`, `MOI_ALLOW_LIVE=true` for a live account, and
@@ -192,9 +197,47 @@ One-time setup for unattended orders:
 - Keep the Mac awake and logged in. A job missed during sleep runs on wake.
 
 Stopping things: **Revoke** on the approval page removes one order, `moi disarm`
-withdraws the batch, `moi kill on` blocks everything, `moi schedule remove` uninstalls.
+withdraws the batch, `moi standing off` withdraws the standing approval for stops and
+cancels the stop orders at the broker, `moi kill on` blocks everything,
+`moi schedule remove` uninstalls.
+
+### Stops that do not wait for Sunday
+
+By default a stop only reports: the sale is proposed in the next weekly report and
+waits for your approval. `moi standing on` changes that. It shows what it would do
+right away, asks you to confirm, and takes the unlock key. From then on:
+
+- **Stop exits.** Every hour in US market hours the trading job re-reads the stop rule.
+  A managed position past its stop is queued as a sale, already approved, and sent as a
+  one-day limit order 5% under the last close (so it fills in a falling market). You get
+  an SOS when it is queued. Rejecting it on the approval page holds it for a week.
+- **Broker backstop.** For each stock and theme ETF the stop rule covers, a GTC trailing
+  stop order rests at the broker, `exit.broker_stop` below the high (25%; the rule
+  itself is 20%, so the rule normally acts first). It works with the Mac off. The
+  hourly job replaces it when the position changes and cancels it before moi sells the
+  same shares.
+
+Things to know:
+
+- `moi standing status` shows the approval, the positions past their stop, and the stop
+  orders journaled at the broker. `moi standing off` withdraws it; the kill switch
+  overrides it without cancelling what already rests at the broker.
+- If you sell a position by hand in TWS, cancel its trailing stop there too. Otherwise
+  the stop still covers shares you no longer hold until the next hourly run cancels it.
+- A backstop sells the whole position in one market order when it fires. It is not
+  bound by `max_order_usd`, and in a gap it fills below its stop price.
+- A stop you cancel in TWS is placed again within the hour; turn the approval off to
+  stop that.
+- TWS must allow orders from the API (the same settings as above). The first real stop
+  order is worth watching in TWS: this order type is tested against a simulated broker,
+  not against a live one.
 
 A sell larger than `max_order_usd` goes out in parts, one per hour, until it is done.
+So does a purchase of T-bills (the cash ETF): it is bought last, with cash already in
+the account, a part at a time. Any other buy over the cap is refused.
+An order refused because "the stored price is far from the broker's" is waiting for a
+split to reach the price history: moi refetches the prices every hour and sends the
+order once they agree. `moi collect prices` does the same by hand.
 An order stuck as `submitted` or `unknown` for a day raises an SOS. Run
 `moi orders --sync` with TWS up; if TWS has no record of it, check the account and
 settle it with `moi orders --resolve ORDER_ID --as cancelled` (or `--as filled`).

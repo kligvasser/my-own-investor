@@ -34,7 +34,7 @@ class CoreConfig(BaseModel):
     trend_months: int = 10
     step: float = 0.05
     park_cash: bool = True
-    cash_step: float = 0.15
+    cash_step: float = 1.0
     cash_buffer: float = 0.03
 
 
@@ -293,29 +293,32 @@ def core_targets(
             else:
                 notes[ticker] = f"rotated out: no longer a top-{cfg.top_n} core pick"
 
-    # 5. Park idle cash in the T-bill ETF (staged by order size, never below zero, and
-    #    never added to while the system cannot see the account). Idle is measured
-    #    against where the core is heading, not this week's staged step: money that a
-    #    pick will take over the next weeks is not parked only to be sold again.
+    # 5. Park idle cash in the T-bill ETF: everything this week's plan leaves unused
+    #    beyond the cash buffer. That includes money a staged pick will take over the
+    #    next weeks: the cash ETF is sold down again as each step is bought.
     if cfg.park_cash and plan.cash_etf:
-        # A pick that may not be added to this week is heading nowhere yet.
-        frozen = set(want) if report.account_blocks else set(blocked or {})
-        dest = {t: want.get(t, 0.0) if t in frozen else w for t, w in full.items()}
-        heading = min(budget, sum(dest.values())) + sum(theme.values())
-        invested = max(sum(targets.values()), heading)
-        idle = 1.0 - invested - stock_total - outside_total - cfg.cash_buffer
-        have = held.get(plan.cash_etf, 0.0)
-        parked = max(0.0, idle)
-        if parked > have + cfg.cash_step:
-            parked = have + cfg.cash_step
-        if report.account_blocks:
-            parked = min(parked, have)
+        used = sum(targets.values()) + stock_total + outside_total
+        parked = parkable(
+            used, held.get(plan.cash_etf, 0.0), cfg, blind=bool(report.account_blocks)
+        )
         if parked > 1e-3:
             targets[plan.cash_etf] = parked
-            notes[plan.cash_etf] = (
-                "cash parking: idle money held in T-bills until a slot or the entry gate opens"
-            )
+            notes[plan.cash_etf] = PARKING_NOTE
     return targets, notes
+
+
+PARKING_NOTE = "cash parking: idle money held in T-bills until a slot or an entry takes it"
+
+
+def parkable(used: float, have: float, cfg: CoreConfig, *, blind: bool = False) -> float:
+    """The cash ETF's weight when the rest of the account uses ``used`` of it.
+
+    Everything idle beyond the cash buffer, never below zero, rising by at most
+    ``cash_step`` a week, and never added to while the system cannot see the account.
+    """
+    parked = max(0.0, 1.0 - used - cfg.cash_buffer)
+    parked = min(parked, have + cfg.cash_step)
+    return min(parked, have) if blind else parked
 
 
 def render_core(plan: CorePlan, targets: dict[str, float], cfg: CoreConfig | None = None) -> str:

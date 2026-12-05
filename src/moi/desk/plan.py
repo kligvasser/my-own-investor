@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from moi.core.rotation import core_targets, get_core_config
+from moi.core.rotation import PARKING_NOTE, core_targets, get_core_config, parkable
 from moi.desk.book import DeskBook
 from moi.report.suggestions import diff_actions
 from moi.risk.engine import apply_policy
@@ -134,10 +134,22 @@ def plan_desk(rules: WeeklyPlan, book: DeskBook) -> tuple[WeeklyPlan, list[str]]
             for t, extra in kept.items():
                 etf_target[t] -= extra * cut
                 notes[t] = "RISK — held weight scaled to keep the account inside its budget"
-    cash_room = max(0.0, 1.0 - sum(target.values()) - sum(etf_target.values()) - outside)
-    if cash_etf and etf_target.get(cash_etf, 0.0) > cash_room + EPS:
-        etf_target[cash_etf] = cash_room
-        notes[cash_etf] = "cash parking limited to the money left over"
+    # T-bills hold what is left: everything idle beyond the cash buffer, which now
+    # includes what the desk held back. The desk may park less; it cannot park more.
+    if cash_etf:
+        etf_target.pop(cash_etf, None)
+        have = rules.held_etfs.get(cash_etf, 0.0)
+        used = sum(target.values()) + sum(etf_target.values()) + outside
+        room = parkable(used, have, cfg, blind=bool(risk.account_blocks)) if cfg.park_cash else 0.0
+        asked = wanted.get(cash_etf, room)
+        if asked > room + EPS:
+            notes[cash_etf] = "cash parking limited to the money left over"
+        elif asked < room - EPS:
+            notes.pop(cash_etf, None)  # the desk's own, smaller, call
+        else:
+            notes[cash_etf] = PARKING_NOTE
+        if min(asked, room) > EPS:
+            etf_target[cash_etf] = min(asked, room)
 
     # --- actions ----------------------------------------------------------------
     urgent = {t for t, note in notes.items() if note.startswith(("RISK", "sized down"))}

@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from moi.config import CONFIG_DIR
 
@@ -38,6 +38,18 @@ class EntryRules(BaseModel):
 class ExitRules(BaseModel):
     trailing_stop: float = 0.20
     stop_lockout_days: int = 28
+    # A stop order resting at the broker, this far below the high (0 = none). It is the
+    # backstop for when the Mac is off, so it must sit below the rule's own stop.
+    broker_stop: float = 0.0
+
+    @model_validator(mode="after")
+    def _backstop_below_the_rule(self) -> ExitRules:
+        if self.broker_stop and not self.trailing_stop < self.broker_stop < 1:
+            raise ValueError(
+                f"exit.broker_stop ({self.broker_stop:.0%}) must be wider than "
+                f"exit.trailing_stop ({self.trailing_stop:.0%}): it is the backstop"
+            )
+        return self
 
 
 class Cluster(BaseModel):

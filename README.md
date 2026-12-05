@@ -26,7 +26,8 @@ Rules decide, the ranking only proposes, and every rule is scored against what h
    theme counted through ETFs, 5% per stock, 20% trailing stops, and a trend gate that
    says when to get back in.
 2. **A diversified ETF core** ([config/core.yaml](config/core.yaml)): about 70% of the
-   account, rotated monthly by momentum with a trend filter; idle money sits in T-bills.
+   account, rotated monthly by momentum with a trend filter; all idle money beyond a 3%
+   buffer sits in T-bills.
 3. **A capped stock sleeve** ([config/universe.yaml](config/universe.yaml)): at most 30%,
    in ranked small and mid-cap hardware names.
 4. **White Swan** ([config/swan.yaml](config/swan.yaml)): reads every news story for
@@ -37,7 +38,8 @@ Rules decide, the ranking only proposes, and every rule is scored against what h
 Each week **the desk**, a Claude agent (Fable 5.2, high effort, on your Claude
 subscription), studies the week: it reads a brief of the account, the rules' plan and
 the data, runs its own statistics on a read-only copy of the database, reviews how its
-past calls did, and writes a target book with a thesis, a bear case, a confidence grade
+past calls did, weighs each signal (White Swan included) by its measured record, and
+writes a target book with a thesis, a bear case, a confidence grade
 and a scoreable claim per position. The risk rules and White Swan then cut that book
 (stops stand, caps and the exposure budget hold), and what is left becomes the approval
 queue. If the desk fails, the queue is the rules' own plan. Run it yourself with the
@@ -47,6 +49,10 @@ queue. If the desk fails, the queue is the rules' own plan. Run it yourself with
 
 - Nothing is sent that you did not approve. Arming freezes exactly the approved list,
   signed with your unlock key, and lapses after 5 days.
+- One exception you can switch on: a standing approval for stops (`moi standing on`).
+  A position that closes past its stop is then sold at the next US open without waiting
+  for the weekly sitting, and a wider trailing stop order rests at the broker for the
+  days the Mac is off. It can only sell, and only a whole position past its stop.
 - Per-order and per-day dollar caps, no margin, no shorting, a ticker whitelist.
 - Orders are sized from the live account at the moment they are sent.
 - A kill switch (`moi kill on`) blocks everything. Order placement is off until you set
@@ -74,6 +80,7 @@ Broker, keys, Telegram and the TWS settings the routine needs:
 | `moi risk` · `moi swan` · `moi learn` | The rules, the news drivers, the scorecard |
 | `moi notify digest` | Today's digest |
 | `moi arm` · `moi disarm` | Arm or withdraw the approved orders |
+| `moi standing on\|off\|status` | The standing approval for stops |
 | `moi kill on\|off` | Kill switch |
 
 `moi --help` lists the rest.

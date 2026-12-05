@@ -30,6 +30,8 @@ entry:                      # "when to jump in"
 exit:
   trailing_stop: 0.20       # from the highest close since entry
   stop_lockout_days: 28     # no re-buy of a stopped name for this long
+  broker_stop: 0.25         # backstop: a trailing stop order resting at the broker, this
+                            # far below the high. Placed only under `moi standing on`.
 
 # Correlated clusters, measured look-through. `weights` is the share of each ETF that
 # counts toward the cluster (rough, editable). `universe: true` adds every stock in the

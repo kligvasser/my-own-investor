@@ -105,6 +105,10 @@ def test_targets_are_staged_and_cash_is_parked(db) -> None:
     targets, _ = core_targets(plan, held, _report(), policy=_policy(), cfg=CFG)
     assert targets["XLE"] == pytest.approx(0.10)
     assert targets["BIL"] == pytest.approx(0.30)
+    # Once the steps and the buffer leave less than that, T-bills hold what is left.
+    held = {"XLE": 0.15, "XLV": 0.15, "XLP": 0.15, "BIL": 0.45}
+    targets, _ = core_targets(plan, held, _report(), policy=_policy(), cfg=CFG)
+    assert targets["BIL"] == pytest.approx(1.0 - 0.60 - CFG.cash_buffer)
 
 
 def test_theme_etf_is_trimmed_to_the_cluster_cap(db) -> None:
@@ -261,9 +265,29 @@ def test_core_steps_come_before_the_theme_etf(db) -> None:
     assert "SMH" not in targets
 
 
-def test_cash_is_parked_only_where_the_core_is_not_heading(db) -> None:
-    """Money the staged picks will take over the next weeks is not parked to be sold again."""
+def test_all_idle_cash_is_parked_beyond_the_buffer(db) -> None:
+    """T-bills hold everything this week's plan leaves unused, also what a staged pick
+    takes later: they are sold down again as each step is bought."""
     _seed(db)
-    plan = core_plan(db, CFG, today=TODAY)
-    targets, _ = core_targets(plan, {"BIL": 0.50}, _report(), policy=_policy(), cfg=CFG)
-    assert targets["BIL"] == pytest.approx(1.0 - 0.60 - CFG.cash_buffer)
+    cfg = CFG.model_copy(update={"cash_step": 1.0})
+    plan = core_plan(db, cfg, today=TODAY)
+    targets, notes = core_targets(plan, {}, _report(), policy=_policy(), cfg=cfg)
+    # Three picks at their first 5% step, the 3% buffer, the rest parked.
+    assert targets["BIL"] == pytest.approx(1.0 - 0.15 - 0.03)
+    assert "cash parking" in notes["BIL"]
+    # Next week the picks take another step each, out of the T-bills.
+    held = {"XLE": 0.05, "XLV": 0.05, "XLP": 0.05, "BIL": 0.82}
+    targets, _ = core_targets(plan, held, _report(), policy=_policy(), cfg=cfg)
+    assert targets["XLE"] == pytest.approx(0.10)
+    assert targets["BIL"] == pytest.approx(1.0 - 0.30 - 0.03)
+
+
+def test_parking_counts_stocks_and_never_adds_while_the_account_is_unseen(db) -> None:
+    _seed(db)
+    cfg = CFG.model_copy(update={"cash_step": 1.0})
+    plan = core_plan(db, cfg, today=TODAY)
+    targets, _ = core_targets(plan, {}, _report(), stock_total=0.20, policy=_policy(), cfg=cfg)
+    assert targets["BIL"] == pytest.approx(1.0 - 0.15 - 0.20 - 0.03)
+    blind = _report(account_blocks=["the account snapshot is too old"])
+    targets, _ = core_targets(plan, {"BIL": 0.10}, blind, policy=_policy(), cfg=cfg)
+    assert targets["BIL"] == pytest.approx(0.10)  # kept, not added to

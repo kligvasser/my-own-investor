@@ -26,6 +26,7 @@ log = get_logger(__name__)
 
 QTY_EPS = 1e-6
 MIN_VALUE_USD = 200.0  # ignore dust (DRIP fractions, rounding) — not decisions
+SPLIT_MIN_RATIO = 1.2  # a split changes the share count by at least this factor
 MATCH_WINDOW_DAYS = 7  # a suggestion approved this long before the fill can claim it
 MATCH_GRACE_DAYS = 2  # ...or this soon after — approving right after trading is normal
 
@@ -58,6 +59,24 @@ def _own_order_qty(
         [ticker, t0, t1],
     ).fetchone()
     return float(row[0]) if row else 0.0
+
+
+def is_split(prev: tuple[float, ...], new: tuple[float, ...]) -> bool:
+    """Whether a change in share count is a split (or reverse split), not a trade.
+
+    Each side is (quantity, average cost, market value). A split changes the number of
+    shares by a fifth or more while the total cost stays where it was and the position's
+    value does not jump; a purchase adds its price to the total cost.
+    """
+    (q0, c0, v0), (q1, c1, v1) = prev[:3], new[:3]
+    if min(q0, q1, c0, c1) <= 0:
+        return False
+    ratio = q1 / q0
+    if 1 / SPLIT_MIN_RATIO < ratio < SPLIT_MIN_RATIO:
+        return False
+    same_cost = abs((q1 * c1) / (q0 * c0) - 1) < 0.01
+    same_value = v0 <= 0 or v1 <= 0 or abs(v1 / v0 - 1) < 0.20
+    return same_cost and same_value
 
 
 def _est_price(
@@ -100,33 +119,37 @@ def detect_external_moves(
     written = 0
     for account, times in by_account.items():
         for t0, t1 in pairwise(times):
-            prev = {
-                t: (float(q), float(ac))
-                for t, q, ac in con.execute(
-                    "SELECT ticker, quantity, avg_cost FROM portfolio_snapshots "
-                    "WHERE account = ? AND taken_at = ?",
-                    [account, t0],
-                ).fetchall()
-            }
-            new = {
-                t: (float(q), float(ac))
-                for t, q, ac in con.execute(
-                    "SELECT ticker, quantity, avg_cost FROM portfolio_snapshots "
-                    "WHERE account = ? AND taken_at = ?",
-                    [account, t1],
-                ).fetchall()
-            }
+            prev, new = (
+                {
+                    t: (float(q), float(ac or 0.0), float(mv or 0.0))
+                    for t, q, ac, mv in con.execute(
+                        "SELECT ticker, quantity, avg_cost, market_value "
+                        "FROM portfolio_snapshots WHERE account = ? AND taken_at = ?",
+                        [account, stamp],
+                    ).fetchall()
+                }
+                for stamp in (t0, t1)
+            )
             for ticker in sorted(set(prev) | set(new)):
                 prev_qty = prev[ticker][0] if ticker in prev else 0.0
                 new_qty = new[ticker][0] if ticker in new else 0.0
                 delta = new_qty - prev_qty
                 if abs(delta) <= QTY_EPS:
                     continue
+                if ticker in prev and ticker in new and is_split(prev[ticker], new[ticker]):
+                    log.info("position_split", ticker=ticker, before=prev_qty, after=new_qty)
+                    continue  # the same holding in a different number of shares
                 # Subtract what moi's own executor did in this window.
                 residual = delta - _own_order_qty(con, ticker, t0, t1)
                 if abs(residual) <= QTY_EPS:
                     continue
-                price = _est_price(con, ticker, residual, prev.get(ticker), new.get(ticker))
+                price = _est_price(
+                    con,
+                    ticker,
+                    residual,
+                    prev[ticker][:2] if ticker in prev else None,
+                    new[ticker][:2] if ticker in new else None,
+                )
                 value = abs(residual) * price if price else None
                 if value is not None and value < min_value_usd:
                     continue
@@ -217,9 +240,27 @@ def match_moves_to_suggestions(
     return matched
 
 
+def _settle_backstops(con: duckdb.DuckDBPyConnection) -> None:
+    """Before the snapshot: put a position the broker's backstop stop sold on file as
+    moi's own sale, so the diff below does not take it for a trade made by hand."""
+    from moi.execute import backstop
+
+    try:
+        lines = backstop.settle(con)
+        for line in lines:
+            log.warning("backstop", line=line)
+        if lines:
+            from moi.report.notify import send
+
+            send("moi stops at the broker:\n" + "\n".join(f"• {x}" for x in lines), level="sos")
+    except Exception as exc:  # best-effort: TWS may simply be down
+        log.warning("backstop_settle_skipped", error=str(exc)[:120])
+
+
 def sync_broker_moves(con: duckdb.DuckDBPyConnection) -> int:
     """Nightly step: snapshot (best-effort) → diff → match. Returns moves detected."""
     with track_run(con, job="collect.broker") as run:
+        _settle_backstops(con)
         fresh = snapshot_account(con)
         detected = detect_external_moves(con)
         matched = match_moves_to_suggestions(con)

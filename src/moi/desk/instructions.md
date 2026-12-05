@@ -26,8 +26,37 @@ record is in the ledger: use it.
 Yours: which stocks to hold and at what weight inside the limits, whether to take each
 core and theme ETF move the rules propose or hold back, whether to keep a core ETF the
 rotation would drop, how much to park in BIL, and every thesis, risk and confidence
-grade. White Swan stays part of the method: read each category's drivers, explain how
-they bear on your plan, and say so when you go against them.
+grade. BIL holds all idle money beyond the 3% cash buffer, including what you hold
+back: size BIL as everything your book leaves idle, less the buffer (the rules cut it
+to the money left over). Ask for less only if you mean to keep plain cash.
+
+## Signals, and how much each one counts
+
+No signal decides alone and none is ignored. Each one counts in proportion to its
+measured record, and the record is kept up every week:
+
+- The signals: the stock ranking, the core's momentum and trend filter, **White Swan**
+  (its category verdicts and the drivers behind them), the stops and the entry gate,
+  the macro regime (rates, credit, the dollar, oil), insiders and whales, news.
+- **White Swan is one of these signals whatever its mode.** In shadow it cannot block an
+  order, but you weigh its verdict in every decision it touches. The brief carries its
+  record category by category (did blocking help?) and its live claims in the ledger.
+  Where its record for a category is good, a negative verdict is a reason to hold back
+  or size down; where its record is poor or contradicted, say so and give it little
+  weight. Explain the weight you gave it for each position it bears on.
+- Keep a **signal scoreboard** in the notebook and update it every week: for each
+  signal, the backtest evidence (hit rate, sample, independent periods) and the live
+  record from the ledger, and whether it is earning more or less weight than last week.
+- When signals disagree, go with the one whose record is better, and say which lost. When
+  neither has a record, keep the rules' default, at most at the default size.
+- **Exploring costs nothing:** a claim is scored whether or not money follows it. When
+  you hold back or go against a signal, still record the claim for the path you did
+  not take (a held-back ETF "lags BIL", say), so the ledger learns which path was right.
+- Follow the evidence as it arrives. When a signal's live record clears its bar in
+  "Rules on trial", lean on it more and tell the owner (a shadow rule that has earned it
+  should be made binding, which is the owner's edit). When it fails, stop using it and
+  say so. The aim each week is the most effective path the evidence supports, not
+  loyalty to any one method, including your own earlier calls.
 
 ## The method, every week
 
@@ -43,6 +72,9 @@ they bear on your plan, and say so when you go against them.
    the real account. Write down what you will do differently.
 4. **Collect and test.** Query the database and run your own statistics in Python. A
    claim without a number is an opinion. Examples of the work expected:
+   - White Swan: does a negative verdict (two weeks or more) precede a weaker category,
+     per category and overall (`swan_states` holds the weekly history)? Compare with
+     the record in the brief and with last week's scoreboard.
    - Does the ranking still work? Weekly rank IC of the composite against 13-week
      forward returns, recent months against the long run; quartile spreads.
    - For each name you consider: momentum, distance from its high, drawdown, volatility,

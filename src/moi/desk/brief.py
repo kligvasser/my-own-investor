@@ -104,6 +104,65 @@ def _actions_table(plan_actions: list[Action]) -> str:
     return "\n".join(lines)
 
 
+def swan_record(con: duckdb.DuckDBPyConnection) -> str:
+    """How White Swan's verdicts have done so far, category by category.
+
+    White Swan is one signal among the desk's, weighed by its record: this is that record.
+    Per category, what its ETF did over the next 8 weeks (relative to the average category)
+    after a reading the gate would have blocked, against all other weeks; then the edges of
+    the driver map that the history supports or contradicts.
+    """
+    from moi.swan.config import get_swan_config
+    from moi.swan.study import run_study, summarize
+
+    try:
+        cfg = get_swan_config()
+        study = run_study(con, cfg)
+    except Exception as exc:
+        log.warning("desk_swan_record_failed", error=str(exc)[:200])
+        return "unavailable this week"
+    if study.start is None:
+        return "not enough price history yet"
+    lines = [
+        f"_Market sensors replayed weekly, {study.start} to {study.end} ({study.weeks} "
+        f"readings; weeks overlap, so about {study.weeks // study.horizon_weeks} independent "
+        f"periods). News signals exist only from {study.news_start or 'n/a'}. Returns are over "
+        f"the next {study.horizon_weeks} weeks, relative to the average category._",
+        "",
+        "| category | weeks the gate would have blocked | return after a block | return "
+        "otherwise | did blocking help? |",
+        "|---|---|---|---|---|",
+    ]
+    for g in sorted((g for g in study.gates if g.blocked_weeks), key=lambda g: -g.blocked_weeks):
+        if g.after_blocked is None or g.after_other is None:
+            continue
+        gap = g.after_other - g.after_blocked
+        helped = "yes" if gap > 0.01 else ("no" if gap < -0.01 else "no difference")
+        lines.append(
+            f"| {cfg.categories[g.category].name} | {g.blocked_weeks} | {g.after_blocked:+.1%} | "
+            f"{g.after_other:+.1%} | {helped} |"
+        )
+    counts = summarize(study)
+    lines += [
+        "",
+        f"Driver-map edges: {counts.get('supported', 0)} supported, "
+        f"{counts.get('contradicted', 0)} contradicted, {counts.get('no evidence', 0)} with no "
+        f"evidence either way, {counts.get('too little data', 0)} with too little data.",
+    ]
+    for e in study.edges:
+        if e.verdict in ("supported", "contradicted") and e.aligned is not None:
+            lines.append(
+                f"- {e.verdict}: {cfg.drivers[e.driver].name} "
+                f"{'helps' if e.sign > 0 else 'hurts'} {cfg.categories[e.category].name} "
+                f"({e.source}, {e.weeks} readings, {e.aligned:+.1%} in the claimed direction)"
+            )
+    lines += [
+        "",
+        "Its live claims are in the prediction ledger below (White Swan negative / positive).",
+    ]
+    return "\n".join(lines)
+
+
 def write_brief(con: duckdb.DuckDBPyConnection, plan: WeeklyPlan) -> Path:
     """Write ``brief.md`` and ``brief.json`` for this week's plan; returns the folder."""
     folder = week_dir(plan.week)
@@ -161,6 +220,8 @@ def write_brief(con: duckdb.DuckDBPyConnection, plan: WeeklyPlan) -> Path:
         render_core(plan.core, plan.etf_target),
         "## White Swan (category drivers; shadow unless binding)",
         render_swan(plan.swan) if plan.swan is not None else "unavailable this week",
+        "## White Swan's record (one signal among yours: weigh it by this)",
+        swan_record(con),
         "## Holdings",
         holdings_digest(con, plan.held, plan.scores, plan.target, from_high=from_high, rules=rules),
         "## Stock ranking (rank-composite score, all scored names)",

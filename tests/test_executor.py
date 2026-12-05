@@ -185,6 +185,31 @@ def test_sell_capped_at_held_quantity(db) -> None:
     assert plan.quantity == 30  # never sells more than (whole) held shares
 
 
+def test_a_full_exit_sells_every_share_despite_float_rounding(db) -> None:
+    """20 shares at $90 in a $100k account: 0.018 * 100000 / 90 is 19.999… in floats."""
+    sid = _seed(db, price=90.0)
+    db.execute("UPDATE suggestions SET action = 'SELL' WHERE id = ?", [sid])
+    plan = _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=20.0)
+    assert plan.quantity == 20
+    # A trim to a weight is exact too: 1.8% → 0.9% is 10 shares.
+    trim = _plan(db, sid, action="TRIM", target_weight=0.009, held_quantity=20.0)
+    assert trim.quantity == 10
+
+
+def test_an_order_is_not_priced_from_a_close_the_broker_disagrees_with(db) -> None:
+    """A split shows at the broker before the price history is restated: the shares
+    held are the new count, the stored close is the old price."""
+    sid = _seed(db)  # stored close: $100
+    _sell(db, sid)
+    with pytest.raises(SafetyError, match="far from the broker's"):
+        _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=45.0, broker_price=33.4)
+    with pytest.raises(SafetyError, match="far from the broker's"):
+        _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=5.0, broker_price=300.0)
+    plan = _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=45.0, broker_price=96.0)
+    assert plan.quantity == 45  # an ordinary day's move is no disagreement
+    assert _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=45.0).quantity == 45
+
+
 def test_refuses_unknown_action(db) -> None:
     sid = _seed(db)
     with pytest.raises(SafetyError, match="unknown action"):
@@ -493,6 +518,60 @@ def test_a_sell_waits_for_tomorrow_once_the_day_is_spent(db) -> None:
         _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=200.0, spent_today=30_000)
     plan = _plan(db, sid, action="SELL", target_weight=0.0, held_quantity=200.0, spent_today=27_000)
     assert plan.partial and plan.quantity == 30  # the $3k left today
+
+
+def _tbills(db) -> str:
+    sid = _seed(db, ticker="BIL", benchmark=True)
+    db.execute("UPDATE universe SET tradable_etf = TRUE, etf_role = 'cash' WHERE ticker = 'BIL'")
+    return sid
+
+
+def test_a_tbill_purchase_over_the_order_cap_goes_out_in_parts(db) -> None:
+    """Parking idle cash is the one buy that is large by design: it is never refused
+    for its size, and every part stays inside both caps."""
+    sid = _tbills(db)
+    plan = _plan(db, sid, ticker="BIL", target_weight=0.40)  # $40k wanted
+    assert plan.side == "BUY" and plan.partial and plan.quantity == 80  # $8k cap at $100
+    # The next part, once the first has filled.
+    plan = _plan(db, sid, ticker="BIL", target_weight=0.40, held_quantity=80.0)
+    assert plan.partial and plan.quantity == 80
+    # The last part is the remainder and closes the suggestion.
+    plan = _plan(db, sid, ticker="BIL", target_weight=0.40, held_quantity=360.0)
+    assert not plan.partial and plan.quantity == 40
+    # The daily cap still binds.
+    plan = _plan(db, sid, ticker="BIL", target_weight=0.40, spent_today=27_000)
+    assert plan.partial and plan.quantity == 30
+    with pytest.raises(SafetyError, match="continues tomorrow"):
+        _plan(db, sid, ticker="BIL", target_weight=0.40, spent_today=30_000)
+
+
+def test_a_tbill_part_takes_only_cash_that_is_there(db) -> None:
+    sid = _tbills(db)
+    plan = _plan(db, sid, ticker="BIL", target_weight=0.40, cash=3_100.0)
+    assert plan.partial and plan.quantity == 30  # 30 x $101 limit fits in $3,100
+    check_cash(plan, cash=3_100.0, already_buying=0.0)
+    with pytest.raises(SafetyError, match="no free cash to park"):
+        _plan(db, sid, ticker="BIL", target_weight=0.40, cash=50.0)
+
+
+def test_only_the_cash_etf_is_bought_in_parts(db) -> None:
+    sid = _seed(db, ticker="XLE", benchmark=True)
+    db.execute("UPDATE universe SET tradable_etf = TRUE, etf_role = 'core' WHERE ticker = 'XLE'")
+    with pytest.raises(SafetyError, match="max_order_usd"):
+        _plan(db, sid, ticker="XLE", target_weight=0.20)
+
+
+def test_tbills_are_bought_last_with_what_the_other_buys_leave(db, fake_ib) -> None:
+    _tbills(db)
+    db.execute("UPDATE suggestions SET target_weight = 0.40 WHERE ticker = 'BIL'")
+    _seed(db)  # ALAB, a $5,000 buy, queued after the T-bills
+    results = execute_approved(db)
+    sent = [r for r in results if r.startswith("SUBMITTED")]
+    assert sent[0].startswith("SUBMITTED BUY 50 ALAB")
+    assert sent[1].startswith("SUBMITTED BUY") and "BIL" in sent[1]
+    assert "part of a larger order" in sent[1]
+    statuses = dict(db.execute("SELECT ticker, status FROM suggestions").fetchall())
+    assert statuses == {"ALAB": "EXECUTED", "BIL": "APPROVED"}  # the rest follows
 
 
 def test_buys_sent_but_unfilled_hold_their_cash(db) -> None:

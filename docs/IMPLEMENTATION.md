@@ -433,7 +433,43 @@ account-level risk control. The ranking still proposes; these layers decide.
   next to the rules'; the week in review counts the desk's calls. After the first real
   run: the summary keeps its bold and is no longer cut short, a full exit fits in the
   action list, the drawdown reads as a distance (no minus sign), an interactive plan
-  names its model, and tests ignore the developer's own bot. Tests 333 → 353.
+  names its model, and tests ignore the developer's own bot. White Swan counts as one
+  of the desk's signals whatever its mode: the brief carries its record per category
+  (did blocking help?), the desk weighs it by that record and keeps a signal
+  scoreboard in the notebook, and claims are recorded for the path not taken. Tests
+  333 → 353.
+- [x] **Stops that act between sittings** (2026-12-05): positions could go through
+  the 20% stop with nothing sold, because a stop only proposed a sale for the next
+  sitting. `moi standing on` (unlock key) gives a standing approval: the hourly
+  job queues and sends the sale of any position past its stop (`execute/standing.py`),
+  and keeps a 25% GTC trailing stop order per covered position at the broker
+  (`execute/backstop.py`, `exit.broker_stop`). Rails: sell-only and whole-position,
+  the backstop is cancelled before moi sells the same shares, never two stops on one
+  position, a fired backstop is journaled as moi's own sale. Also fixed: a full exit
+  could leave one share behind (the weight arithmetic rounded 20 shares down to 19).
+  Migrations 017 and 018. Tests 353 → 376.
+- [x] **T-bills hold all idle cash** (2026-12-05, the owner's decision): the parking
+  rule used to skip money a staged entry was heading for, which left money
+  waiting for staged entries earning nothing for weeks. Now everything beyond the 3% buffer is
+  parked (`core/rotation.py` `parkable`), including what the desk holds back
+  (`desk/plan.py`); `cash_step` is 1.0. A T-bill purchase over the order cap goes out
+  in parts like a sell, last in the batch and only with cash in the account; every
+  other buy over the cap is still refused. Tests 376 → 382.
+- [x] **Splits** (2026-12-05, found by replaying the week's plan on a copy of the
+  database): the broker applies a split to the share count days before the price
+  source restates its history, so for a while the shares held are the new count and
+  the stored close is the old price. In that window an order would have been priced
+  from the wrong close, a new backstop would have been set from the old high (above
+  the market, so it would sell at once), and the change in share count would have been
+  logged as a trade made outside moi. Now: an order for a held share is refused while
+  its stored close is more than 25% from the broker's own price, and the hourly job
+  refetches that ticker's prices; the backstop neither places nor cancels a stop on
+  such a position; a share-count change that leaves the total cost and the value
+  unchanged is read as a split. Also: the standing approval leaves a position to the
+  weekly batch when its full sale is already approved and armed there. Tests 382 → 389.
+- [x] **Sitting early** (2026-12-05): `moi weekly --early` names the report already
+  built as the coming sitting day's, once, so the scheduled routine does not rebuild it
+  and void the approvals (`schedule/sitting.py` `hold_early`). Tests 389 → 390.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has

@@ -54,6 +54,23 @@ def test_detects_buy_sell_and_new_position(db) -> None:
     assert detect_external_moves(db) == 0  # idempotent: pair already processed
 
 
+def test_a_split_is_not_a_trade(db) -> None:
+    """The share count changes, the total cost and the value do not."""
+    _snap(db, T0, "VRT", 4, 300.0)
+    _snap(db, T1, "VRT", 12, 100.0)  # 3-for-1
+    _snap(db, T0, "OLDX", 100, 2.0)
+    _snap(db, T1, "OLDX", 10, 20.0)  # 1-for-10 reverse split
+    assert detect_external_moves(db) == 0
+
+
+def test_tripling_a_position_is_still_a_trade(db) -> None:
+    _snap(db, T0, "VRT", 5, 100.0)
+    _snap(db, T1, "VRT", 15, 100.0)  # ten more shares bought at cost
+    assert detect_external_moves(db) == 1
+    (delta, price) = db.execute("SELECT delta_qty, est_price FROM external_moves").fetchone()
+    assert delta == 10 and abs(price - 100.0) < 0.01
+
+
 def test_own_orders_are_not_external(db) -> None:
     _snap(db, T0, "VRT", 100, 100.0)
     _snap(db, T1, "VRT", 150, 320.0 / 3)

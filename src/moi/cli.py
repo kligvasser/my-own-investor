@@ -593,6 +593,125 @@ def disarm_cmd() -> None:
     typer.secho("Disarmed.", fg=typer.colors.GREEN)
 
 
+@app.command("standing")
+def standing_cmd(
+    state: str = typer.Argument("status", help="on | off | status"),
+) -> None:
+    """The standing approval for stops: sell a position past its stop without waiting
+    for the weekly sitting, and keep a wider stop order resting at the broker.
+
+    `on` asks for the unlock key (when one is configured) after showing what it will do
+    right away. `off` withdraws it and cancels the stop orders at the broker.
+    """
+    from moi.config import get_settings
+    from moi.db import connect
+    from moi.execute import backstop
+    from moi.execute.executor import SafetyError, kill_switch_on
+    from moi.execute.standing import grant, open_stop_ids, revoke, standing
+    from moi.risk.engine import assess
+    from moi.risk.policy import get_policy
+
+    if state not in ("on", "off", "status"):
+        typer.secho("state must be 'on', 'off' or 'status'", fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+    con = connect()
+    policy = get_policy()
+    settings = get_settings()
+
+    def show() -> None:
+        report = assess(con, policy)
+        held = {
+            str(t): float(q)
+            for t, q in con.execute(
+                "SELECT ticker, quantity FROM portfolio_snapshots "
+                "WHERE taken_at = (SELECT max(taken_at) FROM portfolio_snapshots)"
+            ).fetchall()
+        }
+        granted = standing()
+        typer.secho(
+            "Standing approval: "
+            + (f"ON since {granted.granted_at:%a %d %b %Y %H:%M}" if granted else "off"),
+            fg=typer.colors.YELLOW if granted else typer.colors.CYAN,
+        )
+        if settings.ibkr.readonly:
+            typer.echo("  Order placement is switched off (MOI_IBKR__READONLY): nothing is sent.")
+        if kill_switch_on(con):
+            typer.secho("  The kill switch is ON: nothing is sent.", fg=typer.colors.RED)
+        typer.echo(
+            f"  Rule stop {policy.exit.trailing_stop:.0%} below the highest close since entry "
+            "(checked daily, sold at the next US open)."
+        )
+        typer.echo(
+            f"  Broker backstop {policy.exit.broker_stop:.0%} below the high (a trailing stop "
+            "order resting at the broker)."
+            if policy.exit.broker_stop
+            else "  Broker backstop: off (exit.broker_stop in config/risk.yaml)."
+        )
+        past = report.forced_exits
+        typer.echo(f"  Past the rule stop now: {len(past)}")
+        for ticker, reason in past.items():
+            typer.echo(f"    SELL {ticker:6} {reason}")
+        queued = open_stop_ids(con)
+        if queued:
+            typer.echo(f"  Stop exits queued and approved: {len(queued)}")
+        resting = backstop.resting(con)
+        typer.echo(f"  Stop orders at the broker (as journaled): {len(resting)}")
+        for ticker, qty, price, pct, at in resting:
+            typer.echo(
+                f"    {ticker:6} {qty:g} shares, placed {at:%d %b} at {price:,.2f}, "
+                f"trails {pct:.0%}"
+            )
+        plans = backstop.plan_backstops(con, held, report, policy)
+        have = {r[0] for r in resting}
+        todo = [p for p in plans if p.ticker not in have]
+        if todo:
+            typer.echo("  Stop orders it would place (from the last account reading):")
+            for p in todo:
+                typer.echo(
+                    f"    {p.ticker:6} {p.quantity} shares if it falls to {p.stop_price:,.2f}"
+                )
+
+    if state == "status":
+        show()
+        return
+    if state == "off":
+        revoke()
+        typer.secho("Standing approval withdrawn.", fg=typer.colors.GREEN)
+        try:
+            for line in backstop.maintain(con):
+                typer.echo(f"  {line}")
+        except (SafetyError, ConnectionError) as exc:
+            left = len(backstop.resting(con))
+            if left:
+                typer.secho(
+                    f"  {left} stop order(s) are still at the broker ({exc}). The hourly job "
+                    "cancels them once TWS is up, or cancel them in TWS.",
+                    fg=typer.colors.YELLOW,
+                )
+        return
+
+    show()
+    typer.echo("")
+    typer.secho(
+        "Turning this on lets moi sell every position listed as past its stop at the next "
+        "US market open, and any later one the day after it closes past its stop, without "
+        "asking you again. It never buys.",
+        fg=typer.colors.YELLOW,
+    )
+    if not typer.confirm("Give the standing approval?", default=False):
+        raise typer.Exit(code=1)
+    key = typer.prompt("Unlock key", hide_input=True) if settings.trading_unlock_key else None
+    try:
+        grant(key)
+    except SafetyError as exc:
+        typer.secho(f"REFUSED: {exc}", fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    typer.secho(
+        "Standing approval ON. `moi standing off` withdraws it; `moi kill on` stops everything.",
+        fg=typer.colors.YELLOW,
+    )
+
+
 @app.command("execute")
 def execute(
     yes: bool = typer.Option(False, "--yes", help="Skip the live-account confirmation prompt."),
@@ -849,10 +968,38 @@ def weekly(
         "--auto",
         help="Scheduled run: build this week's report once, waiting for the broker login.",
     ),
+    early: bool = typer.Option(
+        False,
+        "--early",
+        help="Sit down early, this once: the report already built stands in for the coming "
+        "sitting day, so the scheduled routine does not rebuild it (and void approvals).",
+    ),
 ) -> None:
     """Run the full weekly pipeline: [collect →] brief → desk → rules → suggestions → report."""
     from moi.db import connect
     from moi.desk.flow import build_week
+
+    if early:
+        from moi.schedule import sitting
+
+        con = connect(wait_lock_seconds=60)
+        try:
+            day = sitting.hold_early(con)
+            ready_at = sitting._since(con, sitting.READY_KEY)
+            announced = sitting._since(con, sitting.ANNOUNCED_KEY)
+            if ready_at is not None and (announced is None or announced < ready_at):
+                sitting.announce(con)
+        except ValueError as exc:
+            typer.secho(str(exc), fg=typer.colors.RED)
+            raise typer.Exit(1) from exc
+        finally:
+            con.close()
+        typer.secho(
+            f"The report already built stands in for {day:%A %-d %B}: the routine will not "
+            "rebuild it that day. The week after runs as usual.",
+            fg=typer.colors.GREEN,
+        )
+        return
 
     if auto:
         import duckdb

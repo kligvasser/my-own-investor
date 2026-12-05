@@ -403,6 +403,36 @@ def test_a_buy_waits_for_cash_and_goes_out_an_hour_later(
     assert len(sent) == 1
 
 
+def test_an_order_held_by_a_price_disagreement_gets_its_prices_refetched(
+    db: Any, live: _FakeIB, sent: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a split the stored price is the old one until the history is restated: the
+    order waits, and the run asks for that ticker's prices again."""
+    import moi.ingest.prices as prices
+
+    _suggest(db, "AAA")
+    _suggest(db, "BBB")
+    arm(db, KEY)
+    refetched: list[list[str]] = []
+
+    def fake_execute(con: Any, **kwargs: Any) -> list[str]:
+        return [
+            "REFUSED AAA: AAA: the stored price $100.00 is far from the broker's $33.40 "
+            "(a split, or bad data)",
+            "REFUSED BBB: BBB: buy $5,000 needs $5,050 (no margin)",
+        ]
+
+    def fake_collect(con: Any, *, years: int, tickers: list[str]) -> int:
+        refetched.append(tickers)
+        return 0
+
+    monkeypatch.setattr(trade, "execute_approved", fake_execute)
+    monkeypatch.setattr(prices, "collect_prices", fake_collect)
+    run_armed(db, MONDAY_OPEN)
+    assert refetched == [["AAA"]]
+    assert sent == []  # a held order is not news; the day's summary lists it
+
+
 def test_a_blocked_run_is_reported_once_a_day(
     db: Any, live: _FakeIB, sent: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -549,6 +579,30 @@ def test_sitting_builds_the_report_once_and_announces_it(
 
     assert _sit(sitting_env) == "done"
     assert sitting_env["reports"] == 1 and len(sent) == 1
+
+
+def test_a_report_built_a_day_early_stands_in_for_one_sitting_only(
+    sitting_env: dict[str, Any], sent: list[str], db: Any
+) -> None:
+    """The owner sat down on Saturday: Sunday's routine must not rebuild the report and
+    void the approvals. The week after runs as usual."""
+    from moi.db import set_control
+
+    sitting_env["reachable"] = True
+    saturday = SITTING_DAY - timedelta(days=1)
+    with pytest.raises(ValueError, match="no report built"):
+        sitting.hold_early(db, now=saturday)  # nothing built yet
+    set_control(db, sitting.READY_KEY, (saturday - timedelta(days=5)).isoformat())
+    with pytest.raises(ValueError, match="no report built"):
+        sitting.hold_early(db, now=saturday)  # last week's report does not count
+    set_control(db, sitting.READY_KEY, saturday.isoformat())
+    assert sitting.hold_early(db, now=saturday + timedelta(hours=2)) == datetime(2026, 11, 29)
+
+    assert _sit(sitting_env) == "done"  # Sunday morning
+    assert _sit(sitting_env, now=LAST_RUN) == "done"  # and the Monday after
+    assert sitting_env["reports"] == 0 and not any("Not built" in m for m in sent)
+    assert _sit(sitting_env, now=SITTING_DAY + timedelta(days=7)) == "ready"  # next week
+    assert sitting_env["reports"] == 1
 
 
 def test_sitting_retries_when_the_account_could_not_be_read(

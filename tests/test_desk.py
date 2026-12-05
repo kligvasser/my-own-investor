@@ -165,12 +165,44 @@ def test_what_the_desk_leaves_out_follows_the_rules(db: Any, stubs: dict[str, An
     assert "the rules' plan applies" in (xle.risk_note or "")
 
 
+def test_tbills_hold_what_the_desk_leaves_idle(db: Any, stubs: dict[str, Any]) -> None:
+    """Money the desk holds back is parked too; the desk may park less, never more."""
+    from moi.core.rotation import get_core_config
+    from moi.desk.plan import plan_desk
+    from moi.report import weekly
+
+    _seed(db, smh=[100 + i * 0.5 for i in range(260)], holdings={}, nlv=100_000)
+    rules = weekly.plan_week(db)
+    cash = rules.core.cash_etf
+    assert cash is not None
+    buffer = get_core_config().cash_buffer
+    passes = [_entry(t, 0.0) for t in rules.etf_target if t != cash]
+
+    def parked(*entries: dict[str, Any]) -> tuple[float, float]:
+        plan, _ = plan_desk(
+            rules, parse_book(_book(_entry("AAA", 0.0), _entry("BBB", 0.04), *passes, *entries))
+        )
+        used = sum(plan.target.values()) + sum(w for t, w in plan.etf_target.items() if t != cash)
+        return plan.etf_target.get(cash, 0.0), used
+
+    # The desk passes on every ETF and says nothing about T-bills: all idle money parks.
+    weight, used = parked()
+    assert used == pytest.approx(0.04)
+    assert weight == pytest.approx(1.0 - 0.04 - buffer)
+    assert weight > rules.etf_target.get(cash, 0.0)  # more than the rules' own book leaves
+    # A smaller ask is the desk's call; a larger one is cut to the money left over.
+    assert parked(_entry(cash, 0.20))[0] == pytest.approx(0.20)
+    assert parked(_entry(cash, 0.95))[0] == pytest.approx(1.0 - 0.04 - buffer)
+
+
 def test_run_weekly_queues_the_desk_plan_and_scores_both(db: Any, stubs: dict[str, Any]) -> None:
     from moi.report import weekly
 
     _seed(db, smh=[100 + i * 0.5 for i in range(260)], holdings={}, nlv=100_000)
     rules = weekly.plan_week(db)
-    entries = [_entry(t, rules.etf_target.get(t, 0.0)) for t in sorted(rules.etf_target)]
+    # T-bills are left out: they take what the rest of the desk's book leaves.
+    cash = rules.core.cash_etf
+    entries = [_entry(t, w) for t, w in sorted(rules.etf_target.items()) if t != cash]
     book = parse_book(_book(_entry("AAA", 0.0), _entry("BBB", 0.04), _entry("CCC", 0.09), *entries))
     book.model = "claude-fable-5-2"
     path = weekly.run_weekly(db, with_llm=False, desk=book)
@@ -266,7 +298,8 @@ def test_a_finished_desk_is_submitted(
         brief = json.loads((folder / "brief.json").read_text())
         entries = [_entry(t, 0.0, claim=None) for t in brief["required"]] + [_entry("BBB", 0.04)]
         (folder / "proposals.json").write_text(json.dumps(_book(*entries)))
-        assert (folder / "brief.md").read_text().startswith("# Desk brief")
+        text = (folder / "brief.md").read_text()
+        assert text.startswith("# Desk brief") and "## White Swan's record" in text
         return runner.DeskRun(ok=True, model="claude-fable-5-2")
 
     monkeypatch.setattr(runner, "run_desk", desk)

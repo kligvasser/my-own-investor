@@ -2,7 +2,8 @@
 
 launchd starts this every hour through the sitting day and the morning after. A run:
 
-1. stops at once if this week's report is already built;
+1. stops at once if this week's report is already built (or one built a day or two
+   early was named as this sitting's with ``moi weekly --early``);
 2. refreshes the data if the daily collection has not run in the last half day;
 3. waits for the broker. The report sizes every order against the live account, so it
    needs TWS logged in; a report built blind would queue nothing. If TWS is not
@@ -38,6 +39,8 @@ log = get_logger(__name__)
 READY_KEY = "weekly_ready_at"  # set by run_weekly when a report was built on a live book
 ANNOUNCED_KEY = "weekly_announced_at"  # set once the owner was told the report is ready
 COLLECTED_KEY = "collect_finished_at"  # set by the collectors' runner
+EARLY_KEY = "weekly_early_for"  # the one sitting day an early report stands in for
+EARLY_WITHIN = timedelta(days=2)  # how long before its sitting day that report may be built
 COLLECT_FRESH = timedelta(hours=12)
 FIRST_HOUR = 7  # the sitting runs start at this hour on the sitting day …
 LAST_HOUR = 15  # … and run until this hour the morning after
@@ -72,6 +75,27 @@ def _since(con: duckdb.DuckDBPyConnection, key: str) -> datetime | None:
 
 def mark(con: duckdb.DuckDBPyConnection, key: str) -> None:
     set_control(con, key, datetime.now().isoformat(timespec="seconds"))
+
+
+def hold_early(con: duckdb.DuckDBPyConnection, now: datetime | None = None) -> datetime:
+    """Let the report already built stand in for the coming sitting day.
+
+    For the week the owner sits down a day or two early: the scheduled routine then
+    leaves that report, its queue, the approvals and the armed batch alone on the
+    sitting day. One time only: the mark names that day, and the week after runs as
+    usual. Returns the sitting day; raises ValueError when there is no recent report.
+    """
+    now = now or datetime.now()
+    coming = window_start(now, weekday_index(get_settings().weekly_day)) + timedelta(days=7)
+    ready_at = _since(con, READY_KEY)
+    if ready_at is None or coming - ready_at > EARLY_WITHIN:
+        raise ValueError(
+            f"no report built in the two days before {coming:%A %-d %B} — "
+            "build it first (`moi weekly`)"
+        )
+    set_control(con, EARLY_KEY, coming.date().isoformat())
+    log.info("sitting_held_early", stands_in_for=coming.date().isoformat())
+    return coming
 
 
 def _dashboard_up() -> bool:
@@ -127,7 +151,8 @@ def run_sitting(
     con = connect()
     try:
         ready_at = _since(con, READY_KEY)
-        if ready_at is not None and ready_at >= start:
+        early = get_control(con, EARLY_KEY) == start.date().isoformat()
+        if ready_at is not None and (ready_at >= start or early):
             announced = _since(con, ANNOUNCED_KEY)
             if announced is None or announced < ready_at:
                 announce(con)

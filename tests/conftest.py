@@ -20,12 +20,14 @@ def db(tmp_path: Path) -> duckdb.DuckDBPyConnection:
 
 @pytest.fixture(autouse=True)
 def _isolated_state_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Kill switch, unlock window and armed batch live in files: never touch the real ones."""
-    from moi.execute import arming, executor
+    """Kill switch, unlock window, armed batch and standing approval live in files:
+    never touch the real ones."""
+    from moi.execute import arming, executor, standing
 
     monkeypatch.setattr(executor, "KILL_FILE", tmp_path / "KILL")
     monkeypatch.setattr(executor, "UNLOCK_FILE", tmp_path / "UNLOCK")
     monkeypatch.setattr(arming, "ARMED_FILE", tmp_path / "ARMED")
+    monkeypatch.setattr(standing, "STANDING_FILE", tmp_path / "STANDING")
 
     from moi.report import notify, telegram
     from moi.schedule import health

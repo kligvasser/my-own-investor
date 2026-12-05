@@ -7,6 +7,8 @@ top_n: 5                  # slots; each slot is weight / top_n of the account
 lookbacks_months: [3, 6, 12]   # momentum = average return over these horizons
 trend_months: 10          # a pick must also sit above its 10-month average, else the slot is cash
 step: 0.05                # staged entry: an ETF's weight may rise at most this much per week
-park_cash: true           # hold idle cash in the cash ETF (role: cash) rather than uninvested
-cash_step: 0.15           # the cash ETF may rise at most this much per week (order-size cap)
+park_cash: true           # hold all idle cash in the cash ETF (role: cash), also money a staged
+                          # entry will take later: it is sold again as each step is bought
+cash_step: 1.0            # the cash ETF may rise at most this much per week (1.0 = no limit;
+                          # a large purchase goes out in parts under the order caps)
 cash_buffer: 0.03         # always leave this share as plain cash for fees and rounding

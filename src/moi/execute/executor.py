@@ -12,16 +12,24 @@ Hard rails, enforced in code and tested in tests/test_executor.py:
        they have filled. Sizing refuses an account not reported in USD.
     4. Per-order and per-day dollar caps from settings (day = journaled non-error orders,
        including 'unknown' outcomes, plus the current batch). A buy over a cap is
-       refused. A sell over a cap goes out in cap-sized parts, one per run, so a risk
-       exit is never blocked by its own size.
+       refused, and so is any order for a held share whose stored price is far from the
+       broker's own (a split the price history has not caught up with). A sell over a
+       cap goes out in cap-sized parts, one per run, so a risk
+       exit is never blocked by its own size; so does a purchase of the cash ETF
+       (T-bills), which is bought last and only with cash already in the account.
     5. Kill switch blocks everything — a DB flag OR the data/KILL file sentinel
        (the file works even while another process holds the DB write lock).
     6. Only paper sessions (every managed account DU...) unless settings.allow_live is
        explicitly true — and live batches additionally require the owner's confirmation:
-       typed at the terminal (moi execute), or given in advance by arming the reviewed
-       batch (execute/arming.py), which is the only way orders go out unattended. The
-       order account must be one the broker session manages, and every order names it.
+       typed at the terminal (moi execute), or given in advance: by arming the reviewed
+       batch (execute/arming.py), or by the standing approval for stop exits
+       (execute/standing.py), which can only sell a whole position past its stop. Those
+       two are the only ways orders go out unattended. The order account must be one the
+       broker session manages, and every order names it.
     7. ``ibkr.readonly`` (the default) refuses all order placement.
+    8. Before a sale, the stop order resting at the broker for that ticker
+       (execute/backstop.py) is cancelled, and the sale is held if that cannot be
+       confirmed: two sell orders on one position could sell it twice.
 
 Sizing is computed from LIVE broker state at execution time (held quantity times latest
 close over ACCOUNT net liquidation — weights everywhere are shares of the whole account,
@@ -40,6 +48,7 @@ import math
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from typing import Any
 
 import duckdb
 
@@ -50,7 +59,12 @@ from moi.runlog import new_run_id
 log = get_logger(__name__)
 
 SLIPPAGE_GUARD = 0.01  # limit price: last close ±1%
+STOP_SLIPPAGE = 0.05  # a stop exit must fill: its limit sits this far under the last close
 MAX_PRICE_AGE_DAYS = 7  # refuse to size an order from a close older than this
+# The stored close against the broker's own price for a position: further apart than
+# this is a split the price history has not caught up with, or bad data.
+PRICE_TOLERANCE = 0.25
+PRICE_DISPUTE = "is far from the broker's"  # marks the refusal; the trade job reads it
 MAX_APPROVAL_AGE_DAYS = 7  # refuse approvals older than this (stale thesis/weights)
 KILL_FILE = DATA_DIR / "KILL"
 NOTHING_ARMED = "nothing armed to send"
@@ -144,7 +158,7 @@ class PlannedOrder:
     quantity: int
     limit_price: float
     est_value: float
-    partial: bool = False  # one cap-sized part of a larger sell: the rest follows later
+    partial: bool = False  # one cap-sized part of a larger order: the rest follows later
 
 
 def plan_order(
@@ -157,6 +171,9 @@ def plan_order(
     net_liquidation: float,
     held_quantity: float,
     spent_today: float | None = None,
+    slippage: float = SLIPPAGE_GUARD,
+    cash: float | None = None,
+    broker_price: float | None = None,
 ) -> PlannedOrder:
     """Validate a single approved suggestion against every rail and size the order.
 
@@ -164,7 +181,10 @@ def plan_order(
     the current weight is derived live from ``held_quantity`` — stored suggestion
     weights are display-only and never size an order. ``spent_today`` is what today's
     orders (and the batch so far) already used of the daily cap; read from the journal
-    when not given.
+    when not given. ``cash`` is the cash free for this order; it sizes a purchase of
+    the cash ETF, which takes what is there and comes back for the rest.
+    ``broker_price`` is the broker's own price for a share already held: an order is
+    never sized or priced from a stored close that disagrees with it.
     """
     settings = get_settings()
 
@@ -210,6 +230,13 @@ def plan_order(
             f"(> {MAX_PRICE_AGE_DAYS} days old) — refresh prices before trading"
         )
 
+    if prices_disagree(price, broker_price):
+        raise SafetyError(
+            f"{ticker}: the stored price ${price:,.2f} {PRICE_DISPUTE} "
+            f"${broker_price:,.2f} (a split, or bad data) — the order waits until prices "
+            "are refreshed (`moi collect prices`)"
+        )
+
     if net_liquidation <= 0:
         raise SafetyError("net liquidation is not positive — refusing to size orders")
 
@@ -233,7 +260,11 @@ def plan_order(
             f"{target_weight:.1%}) — nothing to sell"
         )
 
-    quantity = math.floor(abs(delta_value) / price)
+    # The weight arithmetic is in floats: 20 shares must not come out as 19.999… and
+    # be rounded down to 19.
+    quantity = math.floor(abs(delta_value) / price + 1e-6)
+    if side == "SELL" and target_weight <= 0:
+        quantity = math.floor(held_quantity)  # a full exit sells every whole share held
     if quantity < 1:
         raise SafetyError(f"{ticker}: computed quantity is zero (delta ${delta_value:.0f})")
 
@@ -242,18 +273,30 @@ def plan_order(
             raise SafetyError(f"{ticker}: nothing held — shorting is not allowed")
         quantity = min(quantity, math.floor(held_quantity))  # never below zero position
 
-    limit = price * (1 + SLIPPAGE_GUARD) if side == "BUY" else price * (1 - SLIPPAGE_GUARD)
+    limit = price * (1 + slippage) if side == "BUY" else price * (1 - slippage)
     spent = journaled_today(con) if spent_today is None else spent_today
     room_today = settings.max_daily_usd - spent
     partial = False
-    if side == "SELL":
-        # A sell is never refused for its size: it goes in parts, each within both caps.
+    # A sell is never refused for its size: it goes in parts, each within both caps.
+    # So does a purchase of the cash ETF: parking idle money in T-bills adds no market
+    # risk, and it is the one buy that is large by design. Every other buy over a cap
+    # is refused whole.
+    parking = side == "BUY" and is_cash_etf(con, ticker)
+    if side == "SELL" or parking:
         fits = math.floor(min(settings.max_order_usd, room_today) / price)
         if fits < 1:
             raise SafetyError(
                 f"{ticker}: today's orders reached max_daily_usd "
-                f"${settings.max_daily_usd:,.0f} — the sell continues tomorrow"
+                f"${settings.max_daily_usd:,.0f} — the {'purchase' if parking else 'sell'} "
+                "continues tomorrow"
             )
+        if parking and cash is not None:
+            affordable = math.floor(max(cash, 0.0) / (price * (1 + slippage)))
+            if affordable < 1:
+                raise SafetyError(
+                    f"{ticker}: no free cash to park yet — sells must fill first (no margin)"
+                )
+            fits = min(fits, affordable)
         if fits < quantity:
             quantity, partial = fits, True
     est_value = quantity * price
@@ -276,6 +319,47 @@ def plan_order(
         limit_price=round(limit, 2),
         est_value=est_value,
         partial=partial,
+    )
+
+
+def prices_disagree(stored: float | None, broker: float | None) -> bool:
+    """Whether a stored close and the broker's price for the same share are too far
+    apart to trade on (``PRICE_TOLERANCE``). Unknown on either side is not a disagreement."""
+    if not stored or not broker or stored <= 0 or broker <= 0:
+        return False
+    return abs(stored / broker - 1) > PRICE_TOLERANCE
+
+
+def broker_marks(ib: Any, account: str) -> dict[str, float]:
+    """The broker's own price per share for the stocks held in ``account``.
+
+    From the portfolio feed, which may be partial: a missing ticker simply has no mark.
+    """
+    portfolio = getattr(ib, "portfolio", None)
+    if not callable(portfolio):
+        return {}
+    marks: dict[str, float] = {}
+    for item in portfolio():
+        contract = getattr(item, "contract", None)
+        if getattr(item, "account", account) != account or contract is None:
+            continue
+        if getattr(contract, "secType", "STK") != "STK" or not getattr(item, "position", 0):
+            continue
+        price = getattr(item, "marketPrice", None)
+        if isinstance(price, (int, float)) and price > 0 and math.isfinite(price):
+            marks[contract.symbol] = float(price)
+    return marks
+
+
+def is_cash_etf(con: duckdb.DuckDBPyConnection, ticker: str) -> bool:
+    """Whether ``ticker`` is the ETF idle cash is parked in (role ``cash``)."""
+    return (
+        con.execute(
+            "SELECT 1 FROM universe WHERE ticker = ? AND active "
+            "AND coalesce(tradable_etf, FALSE) AND etf_role = 'cash'",
+            [ticker],
+        ).fetchone()
+        is not None
     )
 
 
@@ -534,11 +618,17 @@ def outdated_suggestions(con: duckdb.DuckDBPyConnection) -> set[str]:
     against an earlier run no longer says what the rules allow. That holds for a run
     that proposed nothing, too: the latest run is when the report was last built on a
     live book, not when the newest suggestion was made.
+
+    Stop exits queued under the standing approval are not part of any weekly run: they
+    neither date the latest run nor go out of date with it (their rule is re-read every
+    day, see ``standing.queue_stop_exits``).
     """
     from moi.db import get_control
     from moi.schedule.sitting import READY_KEY
 
-    latest = con.execute("SELECT max(created_at) FROM suggestions").fetchone()
+    latest = con.execute(
+        "SELECT max(created_at) FROM suggestions WHERE coalesce(origin, 'weekly') != 'stop'"
+    ).fetchone()
     runs = [latest[0]] if latest and latest[0] else []
     raw = get_control(con, READY_KEY)
     if raw:
@@ -550,7 +640,8 @@ def outdated_suggestions(con: duckdb.DuckDBPyConnection) -> set[str]:
         str(i)
         for (i,) in con.execute(
             """SELECT id FROM suggestions
-               WHERE status = 'APPROVED' AND created_at < ? - INTERVAL 1 HOUR""",
+               WHERE status = 'APPROVED' AND coalesce(origin, 'weekly') != 'stop'
+                 AND created_at < ? - INTERVAL 1 HOUR""",
             [max(runs)],
         ).fetchall()
     }
@@ -578,23 +669,28 @@ def execute_approved(
     placed one by one with a kill-switch re-check before each submission.
 
     ``armed=True`` is the unattended path: only suggestions in the batch the owner
-    armed are considered, the armed batch stands in for the unlock window, and orders
-    last one day so an unfilled one is re-priced instead of lingering.
+    armed, and stop exits under the owner's standing approval, are considered. That
+    advance confirmation stands in for the unlock window, and orders last one day so an
+    unfilled one is re-priced instead of lingering.
     """
     from ib_async import LimitOrder, Stock
 
+    from moi.execute.backstop import release
     from moi.execute.queue import approved_unexecuted
+    from moi.execute.standing import open_stop_ids, standing
     from moi.ingest.ibkr import ib_connection
 
     settings = get_settings()
     work = approved_unexecuted(con)
+    stop_ids = open_stop_ids(con)
     if armed:
         from moi.execute.arming import armed_batch
 
         batch = armed_batch()
-        if batch is None:
-            return [NOTHING_ARMED]
-        work = [row for row in work if row[0] in batch.ids]
+        allowed = set(batch.ids) if batch is not None else set()
+        if standing() is not None:
+            allowed |= stop_ids
+        work = [row for row in work if row[0] in allowed]
         if not work:
             return [NOTHING_ARMED]
     if not work:
@@ -648,6 +744,7 @@ def execute_approved(
                 held[p.contract.symbol] = held.get(p.contract.symbol, 0.0) + float(p.position)
         # A buy sent an hour ago that has not filled has not left the cash balance yet.
         cash = float(summary.get("TotalCashValue", 0) or 0) - pending_buys(con)
+        marks = broker_marks(ib, account)
 
         # One order per ticker: sizing reads the holdings once, so a second approved
         # suggestion for the same name (last week's, or a rerun) would buy the full
@@ -658,7 +755,13 @@ def execute_approved(
 
         # Phase 1: plan the whole batch (nothing journaled or sent yet). Sells first,
         # so a reader of the confirmation sees what is being raised before what is spent.
-        work = sorted(work, key=lambda row: 0 if row[2] in ("SELL", "TRIM") else 1)
+        # The cash ETF is bought last: it parks what the other buys leave.
+        def order_of(row: tuple[Any, ...]) -> int:
+            if row[2] in ("SELL", "TRIM"):
+                return 0
+            return 2 if is_cash_etf(con, row[1]) else 1
+
+        work = sorted(work, key=order_of)
         plans: list[PlannedOrder] = []
         batch_total = journaled_today(con)
         buy_total = 0.0
@@ -678,6 +781,9 @@ def execute_approved(
                     raise SafetyError(
                         "a newer approved suggestion exists for this ticker — reject this one"
                     )
+                is_stop = suggestion_id in stop_ids
+                if is_stop and (action != "SELL" or (tw or 0.0) > 0):
+                    raise SafetyError("a standing stop exit can only sell a whole position")
                 plan = plan_order(
                     con,
                     suggestion_id=suggestion_id,
@@ -687,6 +793,9 @@ def execute_approved(
                     net_liquidation=net_liq,
                     held_quantity=held.get(ticker, 0.0),
                     spent_today=batch_total,
+                    slippage=STOP_SLIPPAGE if is_stop else SLIPPAGE_GUARD,
+                    cash=cash - buy_total,
+                    broker_price=marks.get(ticker),
                 )
                 check_cash(plan, cash=cash, already_buying=buy_total)
                 batch_total += plan.est_value
@@ -702,6 +811,15 @@ def execute_approved(
         if confirm is not None and not confirm(account, plans):
             results.append("aborted before submission — no orders sent")
             return results
+
+        # Rail 8, at the last moment: the stop order resting at the broker for a ticker
+        # about to be sold is cancelled first, and its sale waits if that is not certain.
+        held_up = release(con, sorted({p.ticker for p in plans if p.side == "SELL"}))
+        for plan in plans:
+            if plan.ticker in held_up:
+                log.warning("order_refused", ticker=plan.ticker, reason=held_up[plan.ticker])
+                results.append(f"REFUSED {plan.ticker}: {held_up[plan.ticker]}")
+        plans = [p for p in plans if p.ticker not in held_up]
 
         # Phase 2: journal + place, re-checking the kill switch before every order.
         for plan in plans:
@@ -736,7 +854,7 @@ def execute_approved(
                         order_id,
                     ],
                 )
-                # A part of a larger sell leaves its suggestion open: the next run sends
+                # A part of a larger order leaves its suggestion open: the next run sends
                 # the next part once this one has filled.
                 if not plan.partial:
                     con.execute(
@@ -745,7 +863,7 @@ def execute_approved(
                     )
                 results.append(
                     f"SUBMITTED {plan.side} {plan.quantity} {plan.ticker} @ {plan.limit_price}"
-                    + (" (part of a larger sell; the rest follows)" if plan.partial else "")
+                    + (" (part of a larger order; the rest follows)" if plan.partial else "")
                 )
                 log.info("order_submitted", ticker=plan.ticker, qty=plan.quantity)
             except Exception as exc:
