@@ -31,6 +31,8 @@ def test_jobs_registry_is_consistent() -> None:
 def job_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(ops, "JOB_LOG_DIR", tmp_path / "joblogs")
     monkeypatch.setattr(ops, "CURRENT_JOB_FILE", tmp_path / "joblogs" / "current-job.json")
+    # The real database may be held by a scheduled job while the tests run.
+    monkeypatch.setattr(ops, "db_lock_free", lambda: True)
     return tmp_path
 
 

@@ -399,6 +399,35 @@ account-level risk control. The ranking still proposes; these layers decide.
   collection heartbeat, busy-database counting, two-day threshold for flaky sources,
   log rotation, dashboard restart throttle; Telegram refusals fall back to plain text
   and never block the outbox; account numbers and amounts masked. Tests 291 → 323.
+- **Report review (2026-12-05).** A real run read back for mistakes. Polymarket:
+  questions past their end date (Polymarket keeps them open while they resolve) are
+  dropped from the report, the model features and the freshness check, and alerted as
+  ended; nine expired questions replaced. Insiders are counted in people, filings and
+  dollars, not transaction lines (one sale filled at twenty prices was twenty "sells").
+  The holdings review sees each holding's drop from its high and the rule's decision,
+  so it no longer contradicts the rules or mixes P&L with the stop distance. The
+  regime figure is labelled as stock-pick sizing, not account exposure. Community:
+  only the configured sources (Hacker News, GitHub), never job-board pages; a source
+  failing for every ticker two runs in a row raises an alert. Attribution measures
+  holdings at the prices each snapshot carried, so a mid-session snapshot no longer
+  pushes the day's move into "other". The drawdown high is named "high since the rules
+  started" until the rules are a year old, not "12-month high". ib_async logging
+  quietened (it printed the account number). Tests 323 → 333.
+- **The weekly desk (2026-12-05).** The week's trade plan now comes from an agent, not
+  from the ranking alone. `moi desk prepare` writes a brief and a contract of what must
+  be decided; a Claude agent (Fable 5.2, high effort, through the Agent SDK on the
+  owner's Claude login) reviews its notebook and past calls, queries a read-only copy
+  of the database, runs its own tests and writes a target book with a scoreable claim
+  per position. The book goes through the same rules (stock policy, White Swan, the
+  rules' ETF sizes where they are risk limits, the exposure budget) and becomes the
+  queue; the rules' plan is kept as the shadow book, and both sets of claims go to the
+  ledger (`weekly-desk` experiment, source `desk`). Sandboxed: no network, writes only
+  under `data/desk/`, secret files unreadable, output redacted. Two failures in a week,
+  or a plan that does not match the brief, fall back to the rules' plan with a Telegram
+  warning. Interactive twin: the `/weekly-desk` skill. Broker requests now time out
+  after 60 seconds (ib_async waited forever when TWS lost its link to IBKR). Agent SDK
+  0.2.190. The approval card shows the desk's number next to the rules' cut ("the
+  desk asked for 33.0%; the rules allow 30.0%"). Tests 333 → 348.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has

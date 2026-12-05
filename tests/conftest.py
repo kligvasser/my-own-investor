@@ -39,3 +39,17 @@ def _isolated_state_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr(telegram, "_transport", no_network)
     monkeypatch.setattr(notify, "BANNERS", False)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The desk's folders (briefs, plans, notebook) live in a temp dir in tests."""
+    import moi.desk as desk
+    from moi.desk import runner
+
+    root = tmp_path / "desk"
+    monkeypatch.setattr(desk, "DESK_DIR", root)
+    monkeypatch.setattr(desk, "NOTEBOOK", root / "notebook.md")
+    monkeypatch.setattr(runner, "DESK_DIR", root)
+    monkeypatch.setattr(runner, "NOTEBOOK", root / "notebook.md")
+    return root

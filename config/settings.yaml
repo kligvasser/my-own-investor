@@ -34,4 +34,21 @@ social:
   max_tickers: 18     # hard cap per collect run (each ticker takes minutes)
   cadence_days: 6     # skip tickers refreshed within this window
   per_ticker_timeout: 420
-  # sources: "reddit,hackernews,stocktwits"        # optional restriction; empty = all
+  # Only the sources that work without credentials. Left out, checked 2026-12-05:
+  # reddit refuses keyless access (HTTP 403 since 2026-11-10; it comes back with
+  # Reddit credentials in ~/.config/last30days/.env), stocktwits is not a source in
+  # engine v3.19, jobs returns job-board pages rather than discussion, and grounding
+  # needs a Google API key.
+  sources: "hackernews,github"
+
+# The weekly desk (`moi desk`, `/weekly-desk`): an agent on your Claude login that
+# collects, tests and decides the week's trades. Its plan becomes the approval queue
+# after the risk rules and White Swan have cut it; it has no order tools.
+desk:
+  enabled: true
+  model: claude-fable-5-2
+  fallback_model: claude-opus-5-5
+  effort: high
+  max_budget_usd: 25        # notional cap per run; the run stops when it is reached
+  max_turns: 250
+  timeout_minutes: 120      # the Sunday sitting falls back to the rules after this

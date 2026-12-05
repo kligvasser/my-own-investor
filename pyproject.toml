@@ -33,7 +33,7 @@ moi = "moi.cli:app"
 where = ["src"]
 
 [tool.setuptools.package-data]
-moi = ["migrations/*.sql"]
+moi = ["migrations/*.sql", "desk/*.md"]
 
 [tool.ruff]
 line-length = 100
@@ -42,6 +42,14 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.flake8-bugbear]
+# typer declares CLI parameters in argument defaults; the calls are evaluated once.
+extend-immutable-calls = ["typer.Argument", "typer.Option"]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest fixtures shared from another test module are imported by name.
+"tests/test_desk.py" = ["F811"]
 
 [tool.mypy]
 python_version = "3.12"

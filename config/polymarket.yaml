@@ -10,31 +10,31 @@ markets:
   # Rates & macro
   - {slug: "will-no-fed-rate-cuts-happen-in-2026", category: fed}
   - {slug: "will-1-fed-rate-cut-happen-in-2026", category: fed}
-  - {slug: "will-the-fed-decrease-interest-rates-by-25-bps-after-the-july-2026-meeting", category: fed}
+  - {slug: "will-the-fed-increase-interest-rates-by-25-bps-after-the-december-2026-meeting-20260729232808636", category: fed}
+  - {slug: "fed-rate-cut-by-march-2027-meeting", category: fed}
   - {slug: "us-recession-by-end-of-2026", category: macro}
+  - {slug: "us-recession-by-end-of-2027-20260807185409760", category: macro}
 
   # AI race (demand side of the hardware thesis)
-  - {slug: "will-google-have-the-best-ai-model-at-the-end-of-july-2026", category: ai}
-  - {slug: "will-anthropic-have-the-best-ai-model-at-the-end-of-july-2026", category: ai}
+  - {slug: "will-google-have-the-best-ai-model-at-the-end-of-december-2026", category: ai}
+  - {slug: "will-anthropic-have-the-best-ai-model-at-the-end-of-december-2026", category: ai}
   - {slug: "openai-announces-it-has-achieved-agi-before-2027", category: ai}
 
   # Compute / AI-capex proxies — Polymarket has no direct GPU-price or cluster
   # markets; NVDA #1-by-market-cap (monthly: rotate) and the OpenAI IPO complex are
   # the highest-volume stand-ins for AI hardware demand sentiment
-  - {slug: "will-nvidia-be-the-largest-company-in-the-world-by-market-cap-on-july-31-20260624192329841", category: compute}
+  - {slug: "will-nvidia-be-the-largest-company-in-the-world-by-market-cap-on-december-31-244", category: compute}
   - {slug: "openai-ipo-closing-market-cap-above-1t", category: compute}
-  - {slug: "will-openai-ipo-by-september-30-2026", category: compute}
+  - {slug: "will-openai-ipo-by-december-31-2026", category: compute}
 
-  # Energy — data-center power costs + oil-shock risk (monthly WTI: rotate the slug
-  # when the month rolls; the Hormuz market is the persistent supply-disruption proxy)
-  - {slug: "will-wti-reach-100-in-july-2026-928", category: energy}
+  # Energy — oil-shock risk (no open oil-price market as of 2026-12; the Hormuz market is
+  # the persistent supply-disruption proxy — add a monthly WTI market when one lists)
   - {slug: "strait-of-hormuz-traffic-returns-to-normal-by-december-31", category: energy}
 
   # Geopolitics — Taiwan risk is existential for the semi supply chain
   - {slug: "will-china-invade-taiwan-before-2027", category: geopolitics}
   - {slug: "china-x-taiwan-military-clash-before-2027", category: geopolitics}
-  - {slug: "russia-x-ukraine-ceasefire-agreement-by-october-31-2026", category: geopolitics}
+  - {slug: "russia-x-ukraine-ceasefire-agreement-by-march-31-2027", category: geopolitics}
 
-  # US politics — 2026 midterms (policy/tariff/regulation direction)
-  - {slug: "will-the-republican-party-control-the-house-after-the-2026-midterm-elections", category: politics}
-  - {slug: "will-the-republican-party-control-the-senate-after-the-2026-midterm-elections", category: politics}
+  # Chip trade — export rules decide how much of the AI build-out ships to China
+  - {slug: "nvidia-resumes-china-ai-chip-shipments-by-june-30-2027", category: trade}

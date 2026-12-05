@@ -26,11 +26,13 @@ import pandas as pd
 from moi.config import ROOT
 from moi.core.rotation import CorePlan, core_plan, core_targets, render_core
 from moi.db import set_control
+from moi.desk.book import DeskBook, desk_claims, render_desk, sanitize
 from moi.execute.arming import disarm
 from moi.features.store import build_features
 from moi.ingest.moves import detect_external_moves, match_moves_to_suggestions
 from moi.ingest.quality import check_freshness
 from moi.learn.attribution import store_target_book
+from moi.learn.ledger import record
 from moi.learn.report import record_weekly, render_learning
 from moi.logging import get_logger
 from moi.ml.composite import latest_scores
@@ -232,8 +234,14 @@ def run_weekly(
     top_n: int = 12,
     collect: bool = False,
     require_broker: bool = False,
+    desk: DeskBook | None = None,
+    desk_note: str | None = None,
 ) -> Path:
     """Execute the full weekly pipeline; returns the path of the written report.
+
+    With ``desk`` (the desk's plan) the queue is the desk's book after the rules have
+    cut it, and the desk's analysis replaces the commentary agents. ``desk_note`` says
+    why the desk is missing or incomplete; it is printed in the report.
 
     ``require_broker`` is for the scheduled sitting: when the account cannot be read it
     raises ``BrokerUnavailable`` before any agent runs, instead of writing a report that
@@ -247,9 +255,15 @@ def run_weekly(
     stale = [t.table for t in check_freshness(con) if t.state in ("stale", "empty")]
     build_features(con)
 
-    plan = plan_week(con, top_n=top_n)
+    rules_plan = plan = plan_week(con, top_n=top_n)
     if require_broker and not plan.positions_known:
         raise BrokerUnavailable("the broker did not return the account's positions")
+    undecided: list[str] = []
+    if desk is not None:
+        from moi.desk.plan import plan_desk
+
+        desk = sanitize(desk)
+        plan, undecided = plan_desk(rules_plan, desk)
     risk_txt = render_risk(plan.risk)
     core_txt = render_core(plan.core, plan.etf_target)
     swan_txt = render_swan(plan.swan) if plan.swan is not None else ""
@@ -265,7 +279,14 @@ def run_weekly(
     detect_external_moves(con)
     match_moves_to_suggestions(con)
     decisions = decisions_digest(con)
-    holdings = holdings_digest(con, plan.held, plan.scores, plan.target)
+    holdings = holdings_digest(
+        con,
+        plan.held,
+        plan.scores,
+        plan.target,
+        from_high={p.ticker: p.from_high for p in plan.risk.positions if p.from_high is not None},
+        rules={a.ticker: f"{a.action}" + (f" — {a.rule}" if a.rule else "") for a in plan.actions},
+    )
     bundle = signal_bundle(
         plan.portfolio,
         holdings,
@@ -278,12 +299,24 @@ def run_weekly(
         core_txt,
         swan_txt,
     )
-    narrative = assess_actions(plan, bundle) if with_llm else Narrative()
+    if desk is not None:
+        narrative = Narrative(summary=desk.summary, exit_review=desk.holdings_review)
+    elif with_llm:
+        narrative = assess_actions(plan, bundle)
+    else:
+        narrative = Narrative()
 
-    # The binding rule leads the stored thesis so the approval card shows why.
+    # The binding rule leads the stored thesis so the approval card shows why. With a
+    # desk, so does what the desk asked for when the rules cut it (or that it made no
+    # call): the owner sees both numbers on the card, not only in the report.
     for a in plan.actions:
-        if a.rule:
-            a.thesis = f"[{a.rule}] {a.thesis}" if a.thesis else f"[{a.rule}]"
+        tags = [a.rule] if a.rule else []
+        if desk is not None and a.risk_note:
+            tags.append(a.risk_note)
+            a.risk_note = None  # carried by the thesis now; not repeated in the report
+        if tags:
+            tag = "; ".join(tags)
+            a.thesis = f"[{tag}] {a.thesis}" if a.thesis else f"[{tag}]"
 
     # Deltas against a stale book must never reach the queue: sizes would be wrong
     # for whatever changed since the broker was last reachable.
@@ -302,12 +335,18 @@ def run_weekly(
     try:
         # Nothing was queued against a stale book, so nothing is claimed from it either.
         if plan.positions_known:
-            record_weekly(con, plan.actions, plan.core, plan.risk, plan.swan)
+            # The rules' claims are recorded from the rules' own plan, so the ledger keeps
+            # scoring them next to the desk's calls whatever the desk decided.
+            record_weekly(con, rules_plan.actions, plan.core, plan.risk, plan.swan)
+            if desk is not None:
+                record(con, desk_claims(desk))
             # The book the rules asked for includes what they leave alone: holdings
             # outside the universe stay in it, or the shadow would look better or worse
             # for positions no rule could have changed.
             outside = {p.ticker: p.weight for p in plan.risk.positions if not p.managed}
-            store_target_book(con, plan.week.date(), {**outside, **plan.target, **plan.etf_target})
+            store_target_book(
+                con, plan.week.date(), {**outside, **rules_plan.target, **rules_plan.etf_target}
+            )
         learn_txt = render_learning(con)
     except Exception as exc:
         log.warning("learning_unavailable", error=str(exc)[:200])
@@ -325,6 +364,7 @@ def run_weekly(
         core_txt=core_txt,
         swan_txt=swan_txt,
         learn_txt=learn_txt,
+        desk_txt=render_desk(desk, undecided, desk_note) if (desk or desk_note) else "",
         target=plan.target,
         held=plan.held,
         exit_review=narrative.exit_review,

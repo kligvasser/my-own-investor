@@ -56,10 +56,14 @@ def insider_features(
     tickers: list[str],
     window_days: int = 90,
 ) -> pd.DataFrame:
-    """Long rows: insider_net_buys_90d (count of P minus S transactions) and
-    insider_buy_value_90d (sum of purchase value) over a trailing window."""
+    """Long rows: insider_net_buys_90d (filings with purchases minus filings with sales)
+    and insider_buy_value_90d (sum of purchase value) over a trailing window.
+
+    Counted per filing, not per transaction line: one sale filled at twenty prices is
+    twenty lines on one Form 4.
+    """
     txns = con.execute(
-        """SELECT ticker, tx_date, code, value_usd, filed_at
+        """SELECT ticker, accession, tx_date, code, value_usd, filed_at
            FROM insider_form4 WHERE code IN ('P', 'S') AND tx_date IS NOT NULL"""
     ).df()
     if txns.empty:
@@ -79,8 +83,8 @@ def insider_features(
         if vis.empty:
             continue
         for ticker, grp in vis.groupby("ticker"):
-            buys = (grp["code"] == "P").sum()
-            sells = (grp["code"] == "S").sum()
+            buys = grp.loc[grp["code"] == "P", "accession"].nunique()
+            sells = grp.loc[grp["code"] == "S", "accession"].nunique()
             buy_value = grp.loc[grp["code"] == "P", "value_usd"].fillna(0).sum()
             rows.append((str(ticker), week, "insider_net_buys_90d", float(buys - sells)))
             rows.append((str(ticker), week, "insider_buy_value_90d", float(buy_value)))

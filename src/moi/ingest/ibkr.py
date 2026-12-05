@@ -57,6 +57,7 @@ def ib_connection(settings: IBKRSettings | None = None) -> Iterator[IB]:
             f"Could not reach IB Gateway/TWS at {cfg.host}:{cfg.port}. "
             "Is it running with the API enabled? See docs/SETUP.md."
         ) from exc
+    ib.RequestTimeout = cfg.request_timeout
     try:
         yield ib
     finally:
@@ -98,5 +99,7 @@ def ping(settings: IBKRSettings | None = None) -> AccountInfo:
             positions=positions,
             market_values=market_values,
         )
-    log.info("ibkr_ping_ok", account=info.account, positions=len(info.positions))
+    # Job logs are files anyone at the Mac can read: the account number stays out.
+    kind = "paper" if str(info.account).startswith(("DU", "DF")) else "live"
+    log.info("ibkr_ping_ok", account=kind, positions=len(info.positions))
     return info

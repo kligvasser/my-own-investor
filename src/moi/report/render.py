@@ -14,6 +14,15 @@ from moi.ml.portfolio import TargetPortfolio
 from moi.report.suggestions import Action
 
 
+def _regime_line(portfolio: TargetPortfolio) -> str:
+    """The regime scales how big the stock picks are drawn, before the risk rules cut
+    them. It is not the account's exposure, and must not read like it."""
+    return (
+        f"the stock picks are drawn at {portfolio.regime.gross:.0%} of the account in total, "
+        "before the risk rules cap the sleeve; the Risk section sets what the account holds"
+    )
+
+
 def signal_bundle(
     portfolio: TargetPortfolio,
     holdings: str,
@@ -39,7 +48,8 @@ def signal_bundle(
             "### White Swan (what is moving each category: extracted news signals and "
             "market sensors; computed. Explain it, do not second-guess the arithmetic)\n"
             f"{swan_txt or 'unavailable'}",
-            f"### Regime\n{portfolio.regime.name} (gross exposure {portfolio.regime.gross:.0%})",
+            f"### Regime (stock-ranker sizing only; the risk rules above decide total "
+            f"exposure)\n{_regime_line(portfolio)}",
             f"### Target ranking (top {len(portfolio.positions)})\n{ranking}",
             f"### Current holdings\n{holdings}",
             f"### Whales & insiders\n{whales}",
@@ -66,6 +76,7 @@ def render_markdown(
     core_txt: str = "",
     swan_txt: str = "",
     learn_txt: str = "",
+    desk_txt: str = "",
     target: dict[str, float] | None = None,
     exit_review: dict[str, str],
     holdings: str,
@@ -98,6 +109,8 @@ def render_markdown(
         ]
     if summary:
         lines += ["## Summary", "", summary, ""]
+    if desk_txt:
+        lines += ["## Desk analysis", "", desk_txt, ""]
     if risk_txt:
         lines += ["## Risk", "", risk_txt, ""]
     if core_txt:
@@ -107,7 +120,7 @@ def render_markdown(
     lines += [
         "## Regime",
         "",
-        f"**{portfolio.regime.name}** — gross exposure {portfolio.regime.gross:.0%}",
+        f"**{portfolio.regime.name}** — {_regime_line(portfolio)}",
         "",
         macro_txt,
         "",
@@ -156,7 +169,9 @@ def render_markdown(
     lines += ["## Holdings review — sell side", ""]
     if held:
         lines += [
-            "_Every held position judged against the full signal bundle (KEEP / WATCH / EXIT)._",
+            "_Every held position judged against the full signal bundle (KEEP / WATCH / EXIT). "
+            "A holding the risk rules sell is EXIT; the note says whether the other signals "
+            "agree._",
             "",
         ]
         for ticker, weight in sorted(held.items(), key=lambda kv: kv[1], reverse=True):

@@ -35,6 +35,33 @@ log = get_logger(__name__)
 # Engine source_status values that mean "coverage is genuinely complete".
 # Everything else (auth-failed, unreachable, timeout, partial, ...) is a gap.
 CLEAN_STATUSES = {"ok", "no-results", "skipped-unconfigured"}
+# Sources whose items are not people discussing the stock (job-board pages).
+NOT_DISCUSSION = {"jobs"}
+
+
+def configured_social_sources() -> set[str]:
+    """The sources the collector asks the engine for; empty means all of them."""
+    raw = get_settings().social.sources
+    return {s.strip() for s in raw.split(",") if s.strip()}
+
+
+def report_source_health(statuses: list[dict[str, str]]) -> None:
+    """A source that failed for every ticker in a run is down, not unlucky: report it
+    (after two runs in a row), and report it again once it works. Never raises."""
+    if not statuses:
+        return
+    from moi.schedule import health
+
+    sources = {s for status in statuses for s in status}
+    results = {}
+    for source in sorted(sources):
+        seen = [status[source] for status in statuses if source in status]
+        down = all(st not in CLEAN_STATUSES for st in seen)
+        results[f"social source {source}"] = (
+            down,
+            f"failed for all {len(seen)} tickers ({seen[-1]}); the community section is missing it",
+        )
+    health.report_many(results, group="collect", threshold=2)
 
 
 @dataclass(frozen=True)
@@ -278,6 +305,7 @@ def collect_social(
         return 0
 
     total = 0
+    statuses: list[dict[str, str]] = []
     with track_run(con, job="collect.social") as run:
         for ticker in chosen:
             topic = social_topic(ticker, names.get(ticker))
@@ -290,6 +318,7 @@ def collect_social(
                 )
                 items, status, window = parse_export(payload, ticker=ticker)
                 total += upsert_items(con, items)
+                statuses.append(status)
                 record_run(
                     con,
                     ticker,
@@ -306,6 +335,7 @@ def collect_social(
                 log.warning("social_ticker_failed", ticker=ticker, error=str(exc)[:200])
         run.add_rows(total)
         run.detail = f"tickers={len(chosen)}"
+    report_source_health(statuses)
     # Items age out of every digest window long before this; keep the table bounded.
     con.execute(
         "DELETE FROM social_signals WHERE collected_at < ?",

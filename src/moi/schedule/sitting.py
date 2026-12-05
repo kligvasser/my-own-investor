@@ -118,9 +118,9 @@ def run_sitting(
     now: datetime | None = None,
 ) -> str:
     """One scheduled run. Returns 'done' (already built), 'waiting' or 'ready'."""
+    from moi.desk.flow import build_week
     from moi.ingest.runner import collect_everything
     from moi.ops import tws_reachable
-    from moi.report.weekly import run_weekly
 
     now = now or datetime.now()
     start = window_start(now, weekday_index(get_settings().weekly_day))
@@ -159,12 +159,14 @@ def run_sitting(
             return "waiting"
         time.sleep(poll_seconds)
 
-    con = connect()
+    # The desk (when on) works for up to an hour: build_week holds the database only
+    # while preparing and submitting, never while the agent thinks.
     try:
+        build_week(connect, with_llm=with_llm, require_broker=True)
+    except BrokerUnavailable as exc:
+        log.info("sitting_waiting", reason="broker reachable but the account was not read")
+        con = connect()
         try:
-            run_weekly(con, with_llm=with_llm, require_broker=True)
-        except BrokerUnavailable as exc:
-            log.info("sitting_waiting", reason="broker reachable but the account was not read")
             send_once(
                 con,
                 "broker unreadable",
@@ -175,7 +177,11 @@ def run_sitting(
                 level="warn",
             )
             _missed(con, now, start)
-            return "waiting"
+        finally:
+            con.close()
+        return "waiting"
+    con = connect()
+    try:
         announce(con)
         return "ready"
     finally:

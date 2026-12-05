@@ -501,6 +501,10 @@ def sitting_env(db: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dic
     monkeypatch.setattr(runner, "collect_everything", collect)
     monkeypatch.setattr(weekly, "run_weekly", report)
     monkeypatch.setattr(sitting, "_dashboard_up", lambda: False)
+    # The desk agent has its own tests (test_desk): here the report is the stub above.
+    from moi.config import get_settings
+
+    monkeypatch.setattr(get_settings().desk, "enabled", False)
     # run_sitting closes its connection between phases; hand it one it cannot close.
     env["connect"] = lambda: _Unclosable(db)
     return env

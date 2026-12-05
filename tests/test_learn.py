@@ -129,8 +129,9 @@ def test_attribution_splits_market_category_and_selection(db) -> None:
         _px(db, ticker, D0, start)
         _px(db, ticker, date(2026, 12, 11), end)
     for when, nlv, values in (
-        (datetime(2026, 12, 4, 16), 100_000, {"AAA": 50_000, "SMH": 50_000}),
-        (datetime(2026, 12, 11, 16), 125_000, {"AAA": 65_000, "SMH": 60_000}),
+        # Late evening: after the US close wherever the tests run from UTC-4 to UTC+3.
+        (datetime(2026, 12, 4, 23, 30), 100_000, {"AAA": 50_000, "SMH": 50_000}),
+        (datetime(2026, 12, 11, 23, 30), 125_000, {"AAA": 65_000, "SMH": 60_000}),
     ):
         for ticker, value in values.items():
             db.execute(
@@ -210,3 +211,56 @@ def test_weekly_claims_restate_rule_outputs(db) -> None:
 def test_learning_section_renders_on_an_empty_database(db) -> None:
     text = render_learning(db, D0)
     assert "Rules on trial" in text and "collecting evidence" in text
+
+
+def test_a_snapshot_is_priced_at_the_last_close_it_has_seen() -> None:
+    from zoneinfo import ZoneInfo
+
+    from moi.learn.attribution import session_of
+
+    ny = ZoneInfo("America/New_York")
+    israel = ZoneInfo("Asia/Jerusalem")
+    # Friday 11:39 in New York: the market is open, the book holds Thursday's close.
+    assert session_of(datetime(2026, 12, 4, 11, 39, tzinfo=ny)) == date(2026, 12, 3)
+    assert session_of(datetime(2026, 12, 4, 16, 5, tzinfo=ny)) == date(2026, 12, 4)
+    # Saturday morning in Israel is Friday night in New York.
+    assert session_of(datetime(2026, 12, 5, 6, 22, tzinfo=israel)) == date(2026, 12, 4)
+    # Monday before the open still holds Friday's close.
+    assert session_of(datetime(2026, 12, 7, 8, 0, tzinfo=ny)) == date(2026, 12, 4)
+
+
+def test_attribution_measures_holdings_at_the_snapshot_prices(db) -> None:
+    """A mid-session snapshot is neither day's close: the account and its holdings are
+    measured at the prices the snapshots carried, so the day's move is not split between
+    the market and "other". The S&P 500, not held, still uses the closes."""
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    for ticker, bench, role in (("AAA", False, None), ("SMH", True, "theme"), ("SPY", True, None)):
+        db.execute(
+            "INSERT INTO universe (ticker, is_benchmark, etf_role, active) VALUES (?, ?, ?, TRUE)",
+            [ticker, bench, role],
+        )
+    for ticker, thu, fri in (("SPY", 100, 99), ("SMH", 100, 90), ("AAA", 100, 80)):
+        _px(db, ticker, date(2026, 12, 3), thu)
+        _px(db, ticker, date(2026, 12, 4), fri)
+    # 11:39: SMH already 96, AAA 90. Close: SMH 90, AAA 80.
+    for when, nlv, smh, aaa in (
+        (datetime(2026, 12, 4, 11, 39, tzinfo=ny), 100_000, 96.0, 90.0),
+        (datetime(2026, 12, 4, 23, 0, tzinfo=ny), 50_000 * 90 / 96 + 50_000 * 80 / 90, 90.0, 80.0),
+    ):
+        local = when.astimezone().replace(tzinfo=None)  # snapshots store local wall time
+        for ticker, price in (("SMH", smh), ("AAA", aaa)):
+            qty = 50_000 / (96.0 if ticker == "SMH" else 90.0)
+            db.execute(
+                "INSERT INTO portfolio_snapshots VALUES (?, 'U1', ?, ?, 1, ?, ?)",
+                [local, ticker, qty, qty * price, nlv],
+            )
+    policy = RiskPolicy(clusters={"ai": Cluster(proxy="SMH", universe=True, weights={})})
+    a = attribute(db, policy=policy)
+    assert a is not None
+    # SMH -6.25% and AAA -11.1% from the snapshot prices; SPY -1% from the closes.
+    assert a.market == pytest.approx(-0.01)
+    assert a.category == pytest.approx(-0.0625 + 0.01)
+    assert a.selection == pytest.approx(0.5 * ((80 / 90 - 1) - (90 / 96 - 1)))
+    assert a.other == pytest.approx(0.0, abs=1e-9)

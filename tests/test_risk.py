@@ -401,3 +401,18 @@ def test_an_all_cash_account_is_seen_not_blind(db, monkeypatch) -> None:
     report = assess(db, _policy())
     assert not report.blind and report.invested == 0.0 and not report.positions
     assert tradable_etf_weights(db) == {}
+
+
+def test_the_high_is_named_for_what_it_covers() -> None:
+    """While the rules are under a year old, the drawdown high is the high since they
+    started: calling it a 12-month high would hide every earlier loss."""
+    from datetime import date, datetime, timedelta
+
+    from moi.risk.engine import RiskReport, render
+    from moi.risk.policy import RiskPolicy
+
+    report = RiskReport(as_of=datetime.now(), nlv=97_500, high=100_000, drawdown=-0.025)
+    young = RiskPolicy(policy_start=date.today() - timedelta(days=1))
+    assert "high since the rules started" in render(report, young)
+    old = RiskPolicy(policy_start=date.today() - timedelta(days=400))
+    assert "12-month high $100,000" in render(report, old)

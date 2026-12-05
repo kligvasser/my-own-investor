@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from moi.ingest.social import (
+    SocialItem,
     parse_export,
     record_run,
     social_topic,
@@ -117,7 +118,10 @@ def test_social_topic() -> None:
     assert social_topic("VRT", None) == "VRT stock"
 
 
-def test_social_digest(db) -> None:
+def test_social_digest(db, monkeypatch) -> None:
+    from moi.report import digests
+
+    monkeypatch.setattr(digests, "configured_social_sources", lambda: set())  # all sources
     items, status, window = parse_export(EXPORT, ticker="VRT")
     # The digest shows the last 30 days of wall-clock time; the fixture's fixed dates
     # would age out of it, so restamp them as recent.
@@ -140,3 +144,68 @@ def test_social_digest(db) -> None:
 def test_social_digest_empty(db) -> None:
     assert "moi collect social" in social_digest(db, ["VRT"])
     assert "No tickers" in social_digest(db, [])
+
+
+def test_social_digest_shows_only_the_sources_asked_for(db, monkeypatch) -> None:
+    """Job-board pages and sources since dropped are not community discussion, and a
+    dropped source is not a coverage gap."""
+    from moi.report import digests
+
+    monkeypatch.setattr(digests, "configured_social_sources", lambda: {"hackernews"})
+    recent = datetime.now() - timedelta(days=2)
+    rows = [
+        ("hackernews", "VRT liquid cooling thread on HN"),
+        ("reddit", "Vertiv VRT stock discussion on reddit"),
+        ("jobs", "Careers at Vertiv VRT"),
+    ]
+    upsert_items(
+        db,
+        [
+            SocialItem(
+                id=f"i{n}",
+                ticker="VRT",
+                source=source,
+                title=title,
+                url=None,
+                published_at=recent,
+                summary=None,
+                engagement="{}",
+                relevance_score=1.0,
+                cluster_title=None,
+            )
+            for n, (source, title) in enumerate(rows)
+        ],
+    )
+    record_run(
+        db,
+        "VRT",
+        window_days=30,
+        results=3,
+        ok=True,
+        source_status={"hackernews": "ok", "reddit": "error", "jobs": "unreachable"},
+    )
+    digest = social_digest(db, ["VRT"])
+    assert "HN" in digest
+    assert "reddit" not in digest and "Careers" not in digest
+    assert "coverage gaps" not in digest
+
+
+def test_a_source_down_for_every_ticker_is_reported(monkeypatch) -> None:
+    from moi.ingest import social
+    from moi.schedule import health
+
+    sent: list[tuple[dict, int]] = []
+    monkeypatch.setattr(
+        health,
+        "report_many",
+        lambda results, group="", threshold=1: sent.append((results, threshold)),
+    )
+    social.report_source_health(
+        [{"hackernews": "ok", "github": "error"}, {"hackernews": "no-results", "github": "error"}]
+    )
+    ((results, threshold),) = sent
+    assert results["social source github"][0] is True
+    assert results["social source hackernews"][0] is False
+    assert threshold == 2
+    social.report_source_health([])
+    assert len(sent) == 1  # nothing ran, nothing to judge

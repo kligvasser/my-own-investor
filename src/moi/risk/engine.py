@@ -589,10 +589,18 @@ def render(report: RiskReport, policy: RiskPolicy | None = None) -> str:
     policy = policy or get_policy()
     if report.nlv is None:
         return "**Risk: BLIND** — no account snapshot. " + " ".join(report.buy_blocks)
+    # The drawdown clock starts with the rules: until they are a year old the high is
+    # the high since then, and calling it a 12-month high hides every earlier loss.
+    recent_start = policy.policy_start > date.today() - timedelta(days=365)
+    high_label = (
+        f"high since the rules started on {policy.policy_start} (earlier losses are not "
+        "counted; see the learning loop)"
+        if recent_start
+        else "12-month high"
+    )
     lines = [
-        f"- Account value ${report.nlv:,.0f}; 12-month high ${report.high:,.0f} "
-        f"(since {policy.policy_start}); drawdown {report.drawdown:+.1%} "
-        f"(limit -{policy.account.max_drawdown:.0%})",
+        f"- Account value ${report.nlv:,.0f}; {high_label} ${report.high:,.0f}; "
+        f"drawdown {report.drawdown:+.1%} (limit -{policy.account.max_drawdown:.0%})",
         f"- Invested {report.invested:.0%}; the drawdown ladder allows up to "
         f"{report.exposure_cap:.0%}",
         f"- Single stocks {report.satellite_weight:.0%} of the account "

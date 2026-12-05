@@ -23,7 +23,8 @@ def configure_logging(level: str = "INFO", *, json: bool = False) -> None:
 
     # httpx logs every request URL at INFO, and some collectors (FRED) carry the API
     # key in the query string: keep those lines out of the job logs.
-    for noisy in ("httpx", "httpcore"):
+    # ib_async logs every position and portfolio line at INFO, account number included.
+    for noisy in ("httpx", "httpcore", "ib_async"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
     renderer: structlog.types.Processor = (

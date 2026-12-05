@@ -554,3 +554,24 @@ def test_an_order_the_broker_never_saw_can_be_resolved_by_hand(db) -> None:
         resolve_order(db, "o9", "filled")
     with pytest.raises(SafetyError, match="no order"):
         resolve_order(db, "nope", "filled")
+
+
+def test_broker_requests_have_a_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ib_async waits forever by default: a stalled TWS would hold the database forever."""
+    import ib_async
+
+    from moi.config import IBKRSettings
+    from moi.ingest.ibkr import ib_connection
+
+    class FakeIB:
+        RequestTimeout = 0.0
+
+        def connect(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        def isConnected(self) -> bool:
+            return False
+
+    monkeypatch.setattr(ib_async, "IB", FakeIB)
+    with ib_connection(IBKRSettings(request_timeout=45)) as ib:
+        assert ib.RequestTimeout == 45

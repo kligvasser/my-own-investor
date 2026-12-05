@@ -18,13 +18,16 @@ ETF core. Stock picking is a capped sleeve. A human approves every order.
 once the broker is logged in (see [The weekly routine](#the-weekly-routine)):
 
 ```
-ranking ──► risk rules ──► White Swan gate ──► diversified core ──► actions
+ranking ──► risk rules ──► White Swan gate ──► diversified core ──► rules' plan
 (proposes)  (clamp)        (may block adds)    (fills the rest)        │
                                                                        ▼
-            agents write thesis, bear case, grade ──► suggestions (PENDING)
+            brief ──► the desk (agent: reads, queries, tests, decides) ──► target book
                                                                        │
-            learning loop records this week's claims                   ▼
-                                                          you approve ──► executor
+            the same rules and White Swan cut the desk's book ◄────────┘
+                                   │
+                                   ▼
+            suggestions (PENDING) ──► you approve ──► executor
+            learning loop records the desk's and the rules' claims
 ```
 
 1. **Ranking** (`ml/`). A zero-parameter composite (52-week-high proximity, 26/52-week
@@ -39,8 +42,20 @@ ranking ──► risk rules ──► White Swan gate ──► diversified cor
    whatever the stock sleeve left, under the same risk verdict.
 5. **Actions** are the difference between target and held weights. That is stage 1
    (`plan_week`); no model is involved.
-6. **Agents** (`orchestrator/agents.py`) annotate each action and review every held
-   position. They get no tools and cannot change an action.
+6. **The desk** (`desk/`). `prepare` writes a brief (`data/desk/YYYY-Www/brief.md`
+   and `brief.json`): the rules' plan, risk, core, White Swan, holdings, the ranking,
+   how the desk's past calls scored, and a map of the database. A Claude agent
+   (`desk.model`, Fable 5.2 at high effort) works through `desk/instructions.md`: it
+   reviews its notebook and past calls, queries the database read-only, runs its own
+   tests, and writes `proposals.json`, a target weight per ticker with a thesis, a bear
+   case, a confidence grade and a claim the ledger can score. `plan_desk` puts that
+   book through the same rules: `apply_policy` for stocks, White Swan blocks, the rules'
+   ETF sizes as ceilings where they are risk limits, and the exposure budget. Tickers
+   the desk did not decide on follow the rules' plan. The agent runs sandboxed (no
+   network, writes only under `data/desk/`) and the database is not held while it
+   works. If it fails twice, or its plan does not match the brief, the week falls back
+   to the rules' plan, with the agent roles in `orchestrator/agents.py` writing the
+   commentary, and Telegram says why.
 7. **Suggestions** are stored as `PENDING`. If the broker was unreachable, nothing is
    stored: sizes against a stale book would be wrong.
 8. **Learning loop** (`learn/`) freezes this week's claims and reports how earlier ones
@@ -266,7 +281,8 @@ src/moi/
   features/      point-in-time features for the ranking
   backtest/      walk-forward ranking backtest; policy replay
   report/        weekly pipeline, digests, markdown and HTML, notifications, Telegram
-  orchestrator/  agent roles, urgent alerts
+  desk/          the weekly desk: brief, agent runner, its plan cut by the rules
+  orchestrator/  agent roles (fallback commentary), urgent alerts
   execute/       approval queue, arming, and the order layer with its safety rails
   schedule/      the weekly routine: scheduled report, armed orders, job health, launchd
   ingest/        collectors and the daily runner

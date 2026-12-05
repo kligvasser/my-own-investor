@@ -61,5 +61,9 @@ Thumbs.db
 *~
 
 # --- Local AI-tooling state ---
-.claude/
+# Ignored except the weekly-desk skill, which is part of the project.
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/weekly-desk/
 .agents/

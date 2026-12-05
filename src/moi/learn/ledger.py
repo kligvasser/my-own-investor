@@ -39,6 +39,7 @@ LABELS = {
     "trend_gate_open": "Entry gate open: the theme beat cash (13 wks)",
     "swan_negative": "White Swan negative: the category lagged the S&P 500 (8 wks)",
     "swan_positive": "White Swan positive: the category beat the S&P 500 (8 wks)",
+    "desk": "Desk calls: each beats or lags its own benchmark over its own horizon",
 }
 
 

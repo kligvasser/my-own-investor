@@ -36,7 +36,10 @@ Machine-specific non-secret overrides go in `config/settings.local.yaml`
 
 `moi collect social` shells out to a pinned checkout of the
 [last30days](https://github.com/mvanhorn/last30days-skill) research engine for
-Reddit/HN/StockTwits/GitHub sentiment on holdings and top candidates (keyless):
+Hacker News and GitHub discussion of holdings and top candidates (keyless; the
+sources are set in `social.sources` in `config/settings.yaml`. Reddit refuses keyless
+access since November 2026 and needs Reddit credentials in
+`~/.config/last30days/.env` before it can be added back):
 
 ```bash
 git clone --branch v3.19.0 --depth 1 \
@@ -84,7 +87,7 @@ marked to market vs SPY just like queue decisions. Practical notes:
 moi db init            # create DuckDB + apply migrations
 moi collect all        # all sources; congress/macro skip without keys
 moi status             # freshness board — aim for green
-moi weekly             # full pipeline + agent-written report (or --no-llm)
+moi weekly             # full pipeline: the desk decides, the rules cut (or --no-desk, --no-llm)
 moi dashboard          # browse it — start at Mission control (this machine only)
 ```
 
@@ -131,6 +134,14 @@ Notes:
   Agent SDK). The daily job labels only new stories. To label the stored history
   once, run `moi swan --backfill`; `moi swan --history 26` then rebuilds the weekly
   record, marked as backfilled.
+- The weekly desk (`desk:` in `config/settings.yaml`) runs Claude Code through the
+  Agent SDK on your Claude login: `claude-fable-5-2`, effort `high`, falling back to
+  `claude-opus-5-5`, with a dollar budget, a turn limit and a timeout. It needs
+  `claude-agent-sdk>=0.2.190` (older bundled CLIs reject these models). It works in a
+  sandbox: no network, writes only under `data/desk/`, the database read-only. Step by
+  step: `moi desk prepare` (writes the brief), `moi desk sql "SELECT …"`, `moi desk
+  check`, `moi desk submit`; or `moi desk run` for the whole thing headless. In Claude
+  Code, `/weekly-desk` does the same interactively (set `/model` to Fable 5.2, high).
 - `moi swan --study` checks every driver-to-category edge against what happened next.
   `moi backtest policy` replays the risk rules and the core on ETF history.
 - Deposits and withdrawals are not performance. List them in

@@ -34,7 +34,8 @@ dependencies:
       - shap                  # model explanations for reports
 
       # --- LLM / orchestration (plan §7) ---
-      - claude-agent-sdk      # weekly agent runs; claude CLI headless via cron
+      - claude-agent-sdk>=0.2.190  # weekly desk agent; bundles Claude Code 2.1.337, the
+                                  # first versions that run Fable 5.2 and Opus 5.5
       - apscheduler
 
       # --- Dashboard / report (plan §9) ---

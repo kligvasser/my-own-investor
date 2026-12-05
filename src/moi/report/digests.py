@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 
 import duckdb
 
-from moi.ingest.social import CLEAN_STATUSES
+from moi.ingest.social import CLEAN_STATUSES, NOT_DISCUSSION, configured_social_sources
 
 
 def whale_digest(con: duckdb.DuckDBPyConnection) -> str:
@@ -48,20 +48,57 @@ def whale_digest(con: duckdb.DuckDBPyConnection) -> str:
         lines += [f"- {m}: {c} {t or issuer} (${mm:.0f}M)" for m, t, issuer, c, mm in moves]
 
     # Heavy selling is as informative as buying in this universe — show both extremes.
+    # Counted in people and filings, not transaction lines: one sale filled at twenty
+    # prices is twenty lines on one Form 4, and counting lines made a handful of
+    # insiders look like a stampede.
     insiders = con.execute(
-        """
-        SELECT ticker, count(*) FILTER (code = 'P') AS buys,
-               count(*) FILTER (code = 'S') AS sells
-        FROM insider_form4
-        WHERE tx_date > current_date - INTERVAL 90 DAY
-        GROUP BY ticker HAVING buys + sells > 0
-        ORDER BY abs(buys - sells) DESC LIMIT 8
+        f"""
+        SELECT ticker, buyers, sellers, buy_filings, sell_filings, bought, sold
+        FROM ({_INSIDER_90D})
+        WHERE buyers + sellers > 0
+        ORDER BY abs(bought - sold) DESC LIMIT 8
         """
     ).fetchall()
     if insiders:
-        lines.append("\nInsider activity, last 90 days (universe, most net activity):")
-        lines += [f"- {t}: {b} buys / {s} sells" for t, b, s in insiders]
+        lines.append(
+            "\nInsider activity, last 90 days (open-market trades by people, filings and "
+            "dollars; universe names with the most net money moved):"
+        )
+        lines += [
+            f"- {t}: {_insider_side(nb, fb, vb, 'buying')} / {_insider_side(ns, fs, vs, 'selling')}"
+            for t, nb, ns, fb, fs, vb, vs in insiders
+        ]
     return "\n".join(lines)
+
+
+# Open-market purchases (P) and sales (S) per ticker over 90 days.
+_INSIDER_90D = """
+    SELECT ticker,
+           count(DISTINCT insider) FILTER (code = 'P') AS buyers,
+           count(DISTINCT insider) FILTER (code = 'S') AS sellers,
+           count(DISTINCT accession) FILTER (code = 'P') AS buy_filings,
+           count(DISTINCT accession) FILTER (code = 'S') AS sell_filings,
+           coalesce(sum(value_usd) FILTER (code = 'P'), 0) AS bought,
+           coalesce(sum(value_usd) FILTER (code = 'S'), 0) AS sold
+    FROM insider_form4
+    WHERE tx_date > current_date - INTERVAL 90 DAY AND code IN ('P', 'S')
+    GROUP BY ticker
+"""
+
+
+def _money(value: float) -> str:
+    if value >= 1e6:
+        return f"${value / 1e6:.1f}M"
+    if value >= 1e3:
+        return f"${value / 1e3:.0f}k"
+    return f"${value:.0f}"
+
+
+def _insider_side(people: int, filings: int, value: float, verb: str) -> str:
+    if not people:
+        return f"none {verb}"
+    who = f"{people} insider{'' if people == 1 else 's'} {verb}"
+    return f"{who} ({filings} filing{'' if filings == 1 else 's'}, {_money(value)})"
 
 
 def trends_digest(con: duckdb.DuckDBPyConnection) -> str:
@@ -97,8 +134,12 @@ def trends_digest(con: duckdb.DuckDBPyConnection) -> str:
                    WHERE s.ts <= current_date - INTERVAL 7 DAY) AS week_ago
         FROM polymarket_series s
         JOIN polymarket_markets m ON m.slug = s.slug
-        WHERE NOT m.closed
-        GROUP BY 1, 2 ORDER BY 1, 2
+        WHERE NOT m.closed AND (m.end_date IS NULL OR m.end_date > now())
+        GROUP BY 1, 2
+        -- Polymarket leaves a market open for weeks after its end date while it
+        -- resolves; its last price is history by then, not a live probability.
+        HAVING max(s.ts) >= current_date - INTERVAL 14 DAY
+        ORDER BY 1, 2
         """
     ).fetchall()
     if markets:
@@ -115,26 +156,33 @@ def holdings_digest(
     held: dict[str, float],
     scores: dict[str, float],
     target: dict[str, float],
+    *,
+    from_high: dict[str, float] | None = None,
+    rules: dict[str, str] | None = None,
 ) -> str:
-    """Sell-side facts for each held universe position: score rank, insider tape, P&L.
+    """Sell-side facts for each held universe position: score rank, insider tape, P&L,
+    distance from its high since entry, and what the risk rules decided for it.
 
     ``scores`` must be the FULL latest ranking (all scored tickers), not just the
     target picks — a holding that fell out of the top-N still has a rank worth showing.
+    ``rules`` maps a ticker to the rule acting on it this week ("SELL — RISK EXIT …"):
+    the reviewer must see the decision, or it judges a position the rules already sold.
+    P&L (against the purchase price) and the drop from the high (what the trailing stop
+    measures) are different numbers and are labelled so.
     """
+    from_high = from_high or {}
+    rules = rules or {}
     if not held:
         return "No current universe holdings (fresh build or positions unavailable)."
     ranking = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     rank_of = {t: i + 1 for i, (t, _) in enumerate(ranking)}
-    insider = dict(
-        con.execute(
-            """
-            SELECT ticker, count(*) FILTER (code = 'S') - count(*) FILTER (code = 'P')
-            FROM insider_form4
-            WHERE tx_date > current_date - INTERVAL 90 DAY
-            GROUP BY ticker
-            """
+    insider = {
+        t: f"{_insider_side(nb, fb, vb, 'buying')} / {_insider_side(ns, fs, vs, 'selling')}"
+        for t, nb, ns, fb, fs, vb, vs in con.execute(
+            f"SELECT ticker, buyers, sellers, buy_filings, sell_filings, bought, sold "
+            f"FROM ({_INSIDER_90D})"
         ).fetchall()
-    )
+    }
     pnl = dict(
         con.execute(
             """
@@ -144,19 +192,25 @@ def holdings_digest(
             """
         ).fetchall()
     )
-    lines = ["Current holdings (weight, composite rank, 90d insider net sells, unrealized P&L):"]
+    lines = [
+        "Current holdings (weight, composite rank, 90d open-market insider trades, "
+        "P&L vs purchase price, drop from the high since entry, this week's rule decision):"
+    ]
     for ticker, weight in sorted(held.items(), key=lambda kv: kv[1], reverse=True):
         rank = rank_of.get(ticker)
         rank_txt = f"rank {rank}/{len(ranking)}" if rank else "unranked"
         score = scores.get(ticker)
         score_txt = f" score {score:.3f}" if score is not None else ""
         in_target = "in target" if ticker in target else "DROPPED from target"
-        net = insider.get(ticker, 0)
+        tape = insider.get(ticker, "no open-market insider trades")
         gain = pnl.get(ticker)
         gain_txt = f", P&L {gain:+.0%}" if gain is not None else ""
+        drop = from_high.get(ticker)
+        drop_txt = f", {drop:+.0%} from its high" if drop is not None else ""
+        rule_txt = f", rules: {rules[ticker]}" if ticker in rules else ", rules: hold"
         lines.append(
             f"- {ticker}: {weight:.1%}, {rank_txt}{score_txt}, {in_target}, "
-            f"insider net sells {net}{gain_txt}"
+            f"insiders: {tape}{gain_txt}{drop_txt}{rule_txt}"
         )
     return "\n".join(lines)
 
@@ -184,6 +238,9 @@ def social_digest(con: duckdb.DuckDBPyConnection, tickers: list[str], days: int 
     if not runs:
         return "No community/social data collected yet (run `moi collect social`)."
 
+    # Only the sources the collector asks for count: items and gaps left from sources
+    # since dropped (job boards, blocked ones) are not community discussion.
+    wanted = configured_social_sources()
     since = datetime.now() - timedelta(days=days)
     rows = con.execute(
         f"""
@@ -199,6 +256,8 @@ def social_digest(con: duckdb.DuckDBPyConnection, tickers: list[str], days: int 
     ).fetchall()
     by_ticker: dict[str, list[tuple[str, str, str | None, datetime | None]]] = {}
     for ticker, source, title, engagement_json, published, _score, name in rows:
+        if source in NOT_DISCUSSION or (wanted and source not in wanted):
+            continue
         if not _on_topic(title, ticker, name):
             continue
         bucket = by_ticker.setdefault(ticker, [])
@@ -213,7 +272,11 @@ def social_digest(con: duckdb.DuckDBPyConnection, tickers: list[str], days: int 
             continue
         status_json, run_at = run
         status = json.loads(status_json or "{}")
-        gaps = sorted(s for s, st in status.items() if st not in CLEAN_STATUSES)
+        gaps = sorted(
+            s
+            for s, st in status.items()
+            if st not in CLEAN_STATUSES and (not wanted or s in wanted)
+        )
         gap_txt = f" (coverage gaps: {', '.join(gaps)})" if gaps else ""
         age = (datetime.now() - run_at).days if run_at else None
         age_txt = f" (data {age}d old)" if age is not None and age > 10 else ""

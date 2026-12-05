@@ -323,8 +323,12 @@ def _closes(db: Any, ticker: str, closes: list[float], end: datetime) -> None:
 
 @pytest.fixture()
 def account(db: Any) -> datetime:
-    """Two daily readings: the account rose 1% while SPY rose 0.5%; XLE jumped 3%."""
-    now = datetime.now().replace(microsecond=0)
+    """Two daily readings: the account rose 1% while SPY rose 0.5%; XLE jumped 3%.
+
+    Pinned to a Wednesday evening: on a real Saturday the readings and the week-in-review
+    snapshots collide, and the closes land on a weekend.
+    """
+    now = datetime(2026, 12, 2, 18, 0)
     _snapshot(db, now - timedelta(days=1), 100_000, {"XLE": 30_000, "BIL": 20_000})
     _snapshot(db, now - timedelta(minutes=5), 101_000, {"XLE": 30_900, "BIL": 20_000})
     _closes(db, "SPY", [400.0, 400.0, 400.0, 402.0], now)

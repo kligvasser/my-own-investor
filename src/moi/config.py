@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import Field
@@ -36,6 +36,9 @@ class IBKRSettings(BaseSettings):
     client_id: int = 17
     account: str | None = None  # optional explicit account id (e.g. "DU1234567")
     readonly: bool = True  # Phase 0: never place orders
+    # Seconds a blocking request (account summary, positions, bars) may take. ib_async
+    # defaults to waiting forever, and a stalled TWS then holds the database forever.
+    request_timeout: float = 60.0
 
 
 class SocialSettings(BaseSettings):
@@ -51,6 +54,23 @@ class SocialSettings(BaseSettings):
     # Optional comma-separated source restriction (engine --search), e.g.
     # "reddit,hackernews,stocktwits". Empty = engine default (all available sources).
     sources: str = ""
+
+
+class DeskSettings(BaseSettings):
+    """The weekly desk: an agent that analyses the week and writes the trade plan.
+
+    It runs on the owner's Claude login (no API key). Its plan becomes the approval
+    queue after the risk rules and White Swan have cut it; it has no order tools.
+    """
+
+    enabled: bool = True
+    model: str = "claude-fable-5-2"
+    fallback_model: str = "claude-opus-5-5"  # used when the main model is unavailable
+    effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    # Notional spend cap per run (the SDK's estimate); the run stops when it is reached.
+    max_budget_usd: float = 25.0
+    max_turns: int = 250
+    timeout_minutes: int = 120  # the scheduled sitting falls back to the rules after this
 
 
 class _YamlSource(PydanticBaseSettingsSource):
@@ -103,6 +123,8 @@ class Settings(BaseSettings):
     ibkr: IBKRSettings = Field(default_factory=IBKRSettings)
 
     social: SocialSettings = Field(default_factory=SocialSettings)
+
+    desk: DeskSettings = Field(default_factory=DeskSettings)
 
     # SEC EDGAR requires a contact identity ("Name email") on every request.
     # Set MOI_EDGAR_IDENTITY in .env — collectors refuse to run without it.

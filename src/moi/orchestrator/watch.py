@@ -164,6 +164,15 @@ def market_rotation_alerts(
                     key=f"closed:{slug}",
                 )
             )
+        elif end_date is not None and end_date < now:
+            alerts.append(
+                Alert(
+                    "market_rotation",
+                    f"polymarket market ended {end_date:%Y-%m-%d} — rotate the slug: "
+                    f"{question or slug}",
+                    key=f"closed:{slug}",
+                )
+            )
         elif end_date is not None and end_date < now + timedelta(days=3):
             alerts.append(
                 Alert(

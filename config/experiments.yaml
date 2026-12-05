@@ -12,6 +12,13 @@
 # right. Changing a status here is a human decision; git history is the experiment log.
 
 experiments:
+  - id: weekly-desk
+    status: live
+    started: 2026-12-05
+    hypothesis: The desk's calls (each ticker beats or lags its own benchmark over its own horizon) are right more often than not, and its strong calls more often than its weak ones.
+    measure: {source: desk, min_resolved: 20, min_hit_rate: 0.55}
+    if_fail: return the queue to the rules' plan and keep the desk as commentary until it passes
+
   - id: stop-exits
     status: live
     started: 2026-12-04

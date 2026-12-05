@@ -65,11 +65,18 @@ ROLES = {
     + " Role: exit reviewer for currently-held positions. For EACH held ticker listed, "
     "weigh the sell side of the ledger against the full bundle: score rank and trend, "
     "insider selling, whale trims, macro/odds shifts, adverse headlines, souring community "
-    "sentiment. Output exactly "
-    "one line '- TICKER: KEEP|WATCH|EXIT — one-sentence reason'. Use EXIT only when "
-    "several signals independently deteriorated; WATCH when one meaningful signal turned.",
-    "pm": _BASE + " Role: portfolio manager. Write the executive summary: regime, top actions "
-    "(both entries and exits) with one-line rationale, biggest risk this month. If the "
+    "sentiment. Each holding line shows this week's rule decision ('rules: ...'): that "
+    "decision is final. Output exactly one line per ticker: "
+    "'- TICKER: KEEP|WATCH|EXIT — one-sentence reason'. A holding the rules SELL is EXIT, "
+    "always; its reason says whether the other signals agree with the rule or what the "
+    "position gives up. A holding the rules leave alone: EXIT only when several signals "
+    "independently deteriorated; WATCH when one meaningful signal turned. 'P&L' is against "
+    "the purchase price and 'from its high' is what the trailing stop measures: never mix "
+    "the two up.",
+    "pm": _BASE + " Role: portfolio manager. Write the executive summary: the account's risk "
+    "state from the Risk section (drawdown, breaches, what the rules allow), top actions "
+    "(both entries and exits) with one-line rationale, biggest risk this month. The Regime "
+    "figure only sizes the stock picks: never present it as the account's exposure. If the "
     "decision review contains judged outcomes, close with the single clearest lesson from "
     "them (e.g. 'our weak-confidence approvals keep lagging'). 150 words max.",
 }

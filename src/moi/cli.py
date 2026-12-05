@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import typer
 
 from moi.config import get_settings
@@ -837,6 +839,9 @@ def run_all(
 @app.command("weekly")
 def weekly(
     no_llm: bool = typer.Option(False, "--no-llm", help="Numbers-only report (skip agents)."),
+    no_desk: bool = typer.Option(
+        False, "--no-desk", help="Rules' plan with the commentary agents, no desk agent."
+    ),
     top_n: int = typer.Option(12, help="Max positions in the target portfolio."),
     collect: bool = typer.Option(False, "--collect", help="Run all collectors first."),
     auto: bool = typer.Option(
@@ -845,9 +850,9 @@ def weekly(
         help="Scheduled run: build this week's report once, waiting for the broker login.",
     ),
 ) -> None:
-    """Run the full weekly pipeline: [collect →] features → portfolio → suggestions → report."""
+    """Run the full weekly pipeline: [collect →] brief → desk → rules → suggestions → report."""
     from moi.db import connect
-    from moi.report.weekly import run_weekly
+    from moi.desk.flow import build_week
 
     if auto:
         import duckdb
@@ -864,9 +869,138 @@ def weekly(
         typer.echo(f"weekly sitting: {outcome}")
         return
 
-    path = run_weekly(
-        connect(wait_lock_seconds=900), with_llm=not no_llm, top_n=top_n, collect=collect
+    if collect:
+        from moi.ingest.runner import collect_everything
+
+        con = connect(wait_lock_seconds=900)
+        try:
+            for name, outcome in collect_everything(con):
+                typer.echo(f"  {name:12s} {outcome}")
+        finally:
+            con.close()
+    path = build_week(
+        lambda: connect(wait_lock_seconds=900),
+        with_llm=not no_llm,
+        top_n=top_n,
+        use_desk=False if (no_desk or no_llm) else None,
     )
+    typer.secho(f"Weekly report written: {path}", fg=typer.colors.GREEN)
+
+
+desk_app = typer.Typer(
+    help="The weekly desk: the agent that studies the week and writes the plan.",
+    no_args_is_help=True,
+)
+app.add_typer(desk_app, name="desk")
+
+
+def _desk_folder(folder: Path | None) -> Path:
+    from moi.desk import DESK_DIR
+    from moi.desk.book import BRIEF_JSON
+
+    if folder is not None:
+        return folder
+    if (Path.cwd() / BRIEF_JSON).exists():
+        return Path.cwd()
+    weeks = sorted(p for p in DESK_DIR.glob("*-W*") if (p / BRIEF_JSON).exists())
+    if not weeks:
+        typer.secho("No prepared week: run `moi desk prepare`.", fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+    return weeks[-1]
+
+
+@desk_app.command("prepare")
+def desk_prepare(top_n: int = typer.Option(12, help="Max positions for the rules' plan.")) -> None:
+    """Read the broker, plan the rules' week and write the desk's brief."""
+    from moi.db import connect
+    from moi.desk.flow import prepare
+    from moi.schedule.sitting import BrokerUnavailable
+
+    con = connect(wait_lock_seconds=900)
+    try:
+        folder = prepare(con, top_n=top_n, require_broker=True)
+    except BrokerUnavailable as exc:
+        typer.secho(f"{exc}: is TWS logged in?", fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    finally:
+        con.close()
+    typer.echo(f"week folder: {folder}")
+    typer.echo(f"brief:       {folder / 'brief.md'}")
+
+
+@desk_app.command("sql")
+def desk_sql(
+    query: str = typer.Argument(..., help="One SELECT statement."),
+    max_rows: int = typer.Option(200, help="Rows to print at most."),
+) -> None:
+    """Run one read-only SELECT against the database and print the rows."""
+    from moi.desk.sql import QueryRefused, run_select
+
+    try:
+        df = run_select(query, max_rows=max_rows)
+    except QueryRefused as exc:
+        typer.secho(f"REFUSED: {exc}", fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    typer.echo(df.to_string(index=False) if not df.empty else "(no rows)")
+
+
+@desk_app.command("check")
+def desk_check(
+    folder: Path | None = typer.Argument(None, help="Week folder (default: the latest)."),
+) -> None:
+    """Validate proposals.json against the brief: format, tickers, coverage."""
+    from moi.desk.book import BriefContract, DeskError, check_against, load_book
+
+    folder = _desk_folder(folder)
+    try:
+        book = load_book(folder)
+    except DeskError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+    problems = check_against(book, BriefContract.load(folder))
+    if problems:
+        typer.secho("proposals.json disagrees with the brief:", fg=typer.colors.RED)
+        for p in problems:
+            typer.echo(f"- {p}")
+        raise typer.Exit(code=1)
+    total = sum(e.target_weight for e in book.entries)
+    typer.secho(
+        f"OK: {len(book.entries)} positions, {total:.1%} of the account allocated.",
+        fg=typer.colors.GREEN,
+    )
+
+
+@desk_app.command("submit")
+def desk_submit(
+    folder: Path | None = typer.Argument(None, help="Week folder (default: the latest)."),
+) -> None:
+    """Run the desk's plan through the rules, queue it and write the report."""
+    from moi.db import connect
+    from moi.desk.flow import usable_book
+    from moi.report.weekly import run_weekly
+
+    folder = _desk_folder(folder)
+    book, note = usable_book(folder)
+    if book is None:
+        typer.secho(f"NOT submitted: {note}", fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+    con = connect(wait_lock_seconds=900)
+    try:
+        path = run_weekly(con, require_broker=True, desk=book, desk_note=note)
+        queued = con.execute("SELECT count(*) FROM suggestions WHERE status = 'PENDING'").fetchone()
+    finally:
+        con.close()
+    typer.secho(f"Report: {path}", fg=typer.colors.GREEN)
+    typer.echo(f"{queued[0] if queued else 0} suggestion(s) waiting for your approval.")
+
+
+@desk_app.command("run")
+def desk_run() -> None:
+    """Headless: prepare, let the desk agent work, submit. What the Sunday job does."""
+    from moi.db import connect
+    from moi.desk.flow import build_week
+
+    path = build_week(lambda: connect(wait_lock_seconds=900), require_broker=True, use_desk=True)
     typer.secho(f"Weekly report written: {path}", fg=typer.colors.GREEN)
 
 

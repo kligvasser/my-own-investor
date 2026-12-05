@@ -32,7 +32,8 @@ CHECKS: list[FreshnessCheck] = [
         "ts",
         max_age_days=5,
         optional=True,
-        where="slug IN (SELECT slug FROM polymarket_markets WHERE NOT closed)",
+        where="slug IN (SELECT slug FROM polymarket_markets "
+        "WHERE NOT closed AND (end_date IS NULL OR end_date > now()))",
     ),
     FreshnessCheck("news_items", "published_at", max_age_days=5),
     FreshnessCheck("macro_series", "date", max_age_days=45, optional=True),

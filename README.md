@@ -7,7 +7,7 @@ decision a week.**
 proposes buys and sells. You approve them. Orders go out on their own after the next US
 market open, and your phone hears about anything that needs you.
 
-![Approval queue: two pending risk sells, four approved ETF buys, and the Arm button](docs/assets/approval-queue.png)
+![Approval queue: a stop-loss sell and a capped trim with the desk's number next to the rules' cut, three approved ETF buys, and the Arm button](docs/assets/approval-queue.png)
 
 ## Your week
 
@@ -34,8 +34,14 @@ Rules decide, the ranking only proposes, and every rule is scored against what h
 5. **A learning loop** ([config/experiments.yaml](config/experiments.yaml)): every rule's
    output is saved as a claim and scored when due; rules that fail their bar go.
 
-Claude writes a thesis, a bear case and a confidence grade for each suggestion. It
-explains the rules; it cannot change them.
+Each week **the desk**, a Claude agent (Fable 5.2, high effort, on your Claude
+subscription), studies the week: it reads a brief of the account, the rules' plan and
+the data, runs its own statistics on a read-only copy of the database, reviews how its
+past calls did, and writes a target book with a thesis, a bear case, a confidence grade
+and a scoreable claim per position. The risk rules and White Swan then cut that book
+(stops stand, caps and the exposure budget hold), and what is left becomes the approval
+queue. If the desk fails, the queue is the rules' own plan. Run it yourself with the
+`/weekly-desk` skill in Claude Code, or let the Sunday routine run it headless.
 
 ## Safety
 

@@ -20,8 +20,9 @@ actual is the measured effect of not following the rules, or of following them l
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from itertools import pairwise
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
@@ -80,24 +81,76 @@ def _ret(px: pd.DataFrame, ticker: str, start: date, end: date) -> float | None:
     return float(b / a - 1)
 
 
-def _daily_books(con: duckdb.DuckDBPyConnection) -> list[tuple[date, float, dict[str, float]]]:
-    """One book per day (the day's last snapshot): (day, net liquidation, {ticker: value})."""
+def _held_ret(
+    span: tuple[pd.DataFrame, dict[str, float], dict[str, float], date, date], ticker: str
+) -> float | None:
+    """A holding in both books is measured at the prices the snapshots valued it at:
+    exact even when a snapshot was taken mid-session. Anything else (the S&P 500, a
+    theme ETF not held) falls back to the closes of the sessions the books reflect."""
+    px, marks0, marks1, d0, d1 = span
+    a, b = marks0.get(ticker), marks1.get(ticker)
+    if a and b:
+        return b / a - 1
+    return _ret(px, ticker, d0, d1)
+
+
+US_MARKET = ZoneInfo("America/New_York")
+US_CLOSE = time(16, 0)
+
+
+def session_of(taken_at: datetime) -> date:
+    """The last US session whose close a snapshot already reflects.
+
+    Snapshots carry local wall-clock time. One taken before the close (or on a weekend
+    morning) holds the previous session's prices, so its returns must be measured from
+    that close, not from the calendar day's: an intraday snapshot read against the same
+    day's close made a day's whole move look like it came from nowhere.
+    """
+    local = taken_at if taken_at.tzinfo else taken_at.astimezone()
+    ny = local.astimezone(US_MARKET)
+    day = ny.date() if ny.time() >= US_CLOSE else ny.date() - timedelta(days=1)
+    while day.weekday() >= 5:  # holidays fall through to the price lookup's asof
+        day -= timedelta(days=1)
+    return day
+
+
+Book = tuple[date, date, float, dict[str, float], dict[str, float]]
+
+
+def _daily_books(con: duckdb.DuckDBPyConnection) -> list[Book]:
+    """One book per US session (its last snapshot): (snapshot day, session priced,
+    net liquidation, {ticker: value}, {ticker: price the snapshot valued it at})."""
     df = con.execute(
-        """SELECT taken_at, ticker, market_value, net_liquidation
+        """SELECT taken_at, ticker, quantity, market_value, net_liquidation
            FROM portfolio_snapshots
            WHERE net_liquidation > 0
-             AND taken_at IN (SELECT max(taken_at) FROM portfolio_snapshots
-                              GROUP BY CAST(taken_at AS DATE))
            ORDER BY taken_at"""
     ).df()
-    books: list[tuple[date, float, dict[str, float]]] = []
-    for taken_at, grp in df.groupby("taken_at"):
-        held = {
-            str(t): float(v)
-            for t, v in zip(grp["ticker"], grp["market_value"], strict=True)
-            if v and v > 0
-        }
-        books.append((pd.Timestamp(taken_at).date(), float(grp["net_liquidation"].iloc[0]), held))
+    if df.empty:
+        return []
+    df["session"] = [session_of(pd.Timestamp(ts).to_pydatetime()) for ts in df["taken_at"]]
+    last = df.groupby("session")["taken_at"].transform("max")
+    df = df[df["taken_at"] == last]
+    books: list[Book] = []
+    for (session, taken_at), grp in df.groupby(["session", "taken_at"]):
+        held: dict[str, float] = {}
+        marks: dict[str, float] = {}
+        for ticker, qty, value in zip(
+            grp["ticker"], grp["quantity"], grp["market_value"], strict=True
+        ):
+            if value and value > 0:
+                held[str(ticker)] = float(value)
+                if qty and qty > 0:
+                    marks[str(ticker)] = float(value) / float(qty)
+        books.append(
+            (
+                pd.Timestamp(taken_at).date(),
+                session,
+                float(grp["net_liquidation"].iloc[0]),
+                held,
+                marks,
+            )
+        )
     return books
 
 
@@ -122,33 +175,35 @@ def attribute(
         ).fetchall()
     }
     theme_proxy = next((c.proxy for c in policy.clusters.values() if c.universe), None)
-    tickers = {t for _, _, held in books for t in held} | {MARKET}
+    tickers = {t for _, _, _, held, _ in books for t in held} | {MARKET}
     if theme_proxy:
         tickers.add(theme_proxy)
     px = _prices(con, tickers)
-    base = books[0][1]
+    base = books[0][2]
     market = category = selection = 0.0
     gaps = 0
-    for (d0, nlv0, held), (d1, _, _) in pairwise(books):
+    for (_, d0, nlv0, held, marks0), (_, d1, _, _, marks1) in pairwise(books):
         if (d1 - d0).days > LONG_GAP_DAYS:
             gaps += 1
         scale = nlv0 / base  # contributions are expressed against the starting account
-        r_market = _ret(px, MARKET, d0, d1) or 0.0
+
+        span = (px, marks0, marks1, d0, d1)
+        r_market = _held_ret(span, MARKET) or 0.0
         for ticker, value in held.items():
             weight = value / nlv0
-            r = _ret(px, ticker, d0, d1)
+            r = _held_ret(span, ticker)
             is_bench, role = meta.get(ticker, (False, None))
             if r is None or role == "cash":
                 continue  # unpriced or cash-like: lands in "other"
             if not is_bench and ticker in meta and theme_proxy:
-                r_cat = _ret(px, theme_proxy, d0, d1)
+                r_cat = _held_ret(span, theme_proxy)
                 r_cat = r if r_cat is None else r_cat
             else:
                 r_cat = r  # an ETF (or an outside holding) is its own category
             market += scale * weight * r_market
             category += scale * weight * (r_cat - r_market)
             selection += scale * weight * (r - r_cat)
-    account = books[-1][1] / base - 1
+    account = books[-1][2] / base - 1
     return Attribution(
         label=label,
         start=books[0][0],
@@ -203,5 +258,5 @@ def shadow_book(con: duckdb.DuckDBPyConnection) -> Shadow | None:
     actual = None
     books = [b for b in _daily_books(con) if b[0] >= start]
     if len(books) >= 2:
-        actual = books[-1][1] / books[0][1] - 1
+        actual = books[-1][2] / books[0][2] - 1
     return Shadow(start=start, end=end, weeks=len(weeks), shadow=nav - 1, actual=actual)

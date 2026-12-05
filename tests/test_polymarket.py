@@ -128,3 +128,58 @@ def test_market_rotation_alerts(db) -> None:
     keys = {a.key for a in alerts}
     assert keys == {"closed:dead-market", "expiring:expiring-market"}
     assert all(a.kind == "market_rotation" for a in alerts)
+
+
+def test_a_market_past_its_end_date_is_reported_as_ended(db) -> None:
+    """Polymarket keeps a market open for weeks after its end date while it resolves."""
+    from datetime import datetime, timedelta
+
+    from moi.orchestrator.watch import market_rotation_alerts
+
+    db.execute(
+        """INSERT INTO polymarket_markets (slug, question, category, closed, end_date, updated_at)
+           VALUES ('ended-market', 'By July?', 'fed', FALSE, ?, now())""",
+        [datetime.now() - timedelta(days=90)],
+    )
+    (alert,) = market_rotation_alerts(db, tracked={"ended-market"})
+    assert alert.key == "closed:ended-market" and "ended" in alert.message
+
+
+def test_trends_show_only_live_markets(db) -> None:
+    from datetime import date, datetime, timedelta
+
+    from moi.report.digests import trends_digest
+
+    now = datetime.now()
+    db.execute(
+        """INSERT INTO polymarket_markets (slug, question, category, closed, end_date, updated_at)
+           VALUES ('live', 'Live question?', 'fed', FALSE, ?, now()),
+                  ('ended', 'Ended question?', 'ai', FALSE, ?, now()),
+                  ('quiet', 'No new prices?', 'macro', FALSE, NULL, now())""",
+        [now + timedelta(days=30), now - timedelta(days=60)],
+    )
+    today = date.today()
+    db.executemany(
+        "INSERT INTO polymarket_series (slug, ts, prob) VALUES (?, ?, ?)",
+        [
+            ("live", today - timedelta(days=1), 0.4),
+            ("ended", today - timedelta(days=1), 1.0),
+            ("quiet", today - timedelta(days=40), 0.2),
+        ],
+    )
+    text = trends_digest(db)
+    assert "Live question?" in text
+    assert "Ended question?" not in text and "No new prices?" not in text
+
+
+def test_a_category_whose_markets_stopped_goes_empty_not_frozen() -> None:
+    import pandas as pd
+
+    from moi.features.market import _asof_weekly
+
+    weeks = pd.date_range("2026-01-02", periods=6, freq="W-FRI")
+    series = pd.Series([0.3], index=[pd.Timestamp("2026-01-01")])
+    out = _asof_weekly(series, weeks, max_age=pd.Timedelta(days=14))
+    assert out.iloc[0] == 0.3 and out.iloc[1] == 0.3
+    assert out.iloc[2:].isna().all()
+    assert _asof_weekly(series, weeks).notna().all()  # no limit: carries forward
