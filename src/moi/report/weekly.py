@@ -38,7 +38,7 @@ from moi.logging import get_logger
 from moi.ml.composite import latest_scores
 from moi.ml.portfolio import TargetPortfolio, build_portfolio
 from moi.report.decisions import decisions_digest
-from moi.report.digest import SUMMARY_KEY
+from moi.report.digest import DESK_KEY, SUMMARY_KEY
 from moi.report.digests import (
     holdings_digest,
     news_digest,
@@ -326,6 +326,15 @@ def run_weekly(
         disarm()
         mark(con, READY_KEY)
         set_control(con, SUMMARY_KEY, narrative.summary)
+        # Who made the plan, for the phone: the desk and its model, or why it did not.
+        if desk is not None:
+            set_control(con, DESK_KEY, f"desk|{desk.model or 'the desk'}")
+        elif desk_note:
+            from moi.report.notify import redact
+
+            set_control(con, DESK_KEY, f"fallback|{redact(desk_note)}")
+        else:
+            set_control(con, DESK_KEY, "")
     else:
         log.warning("suggestions_not_stored", reason="broker unreachable (stale book)")
 

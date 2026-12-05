@@ -454,6 +454,59 @@ def test_report_ready_message_carries_the_summary_and_the_actions(
     assert [m for m, _d in bot.calls][-1] == "sendDocument"
 
 
+def _desk_claim(db: Any, i: int, outcome: str | None, source: str = "desk") -> None:
+    db.execute(
+        """INSERT INTO predictions (id, made_at, made_on, source, subject, benchmark,
+           direction, horizon_days, due_on, claim, resolved_at, outcome)
+           VALUES (?, now(), '2026-10-01', ?, 'XLE', 'SPY', 1, 30, '2026-10-31', 'c', ?, ?)""",
+        [f"p{source}{i}", source, datetime(2026, 11, 30) if outcome else None, outcome],
+    )
+
+
+def test_report_ready_names_the_desk_its_cuts_and_its_record(db: Any, bot: _Bot) -> None:
+    from moi.db import set_control
+
+    db.execute(
+        """INSERT INTO suggestions (id, created_at, week_end, ticker, action, current_weight,
+           target_weight, thesis, confidence, status)
+           VALUES ('s1', now(), '2026-12-04', 'SMH', 'TRIM', 0.38, 0.30,
+                   '[RISK — cap; the desk asked for 33.0%; the rules allow 30.0%] keep', 'moderate',
+                   'PENDING')"""
+    )
+    set_control(db, digest.DESK_KEY, "desk|claude-fable-5-2")
+    text = digest.compose_ready(db) or ""
+    assert "Plan by the desk (claude-fable-5-2)" in text
+    assert "• TRIM SMH 38.0% → 30.0% ⚠️ risk rule ✂️ desk asked 33.0% · moderate" in text
+    assert "<b>Desk record</b>: no calls scored yet (0 running)" in text
+    for i, outcome in enumerate(("right", "right", "wrong")):
+        _desk_claim(db, i, outcome)
+    for i, outcome in enumerate(("right", "wrong")):
+        _desk_claim(db, i, outcome, source="rules")
+    text = digest.compose_ready(db) or ""
+    assert "<b>Desk record</b>: 2 of 3 right (67%) · rules 50% of 2" in text
+
+    set_control(db, digest.DESK_KEY, "fallback|the desk did not finish: <timeout>")
+    text = digest.compose_ready(db) or ""
+    assert "The rules' plan: the desk did not produce one" in text and "&lt;timeout&gt;" in text
+    assert "Desk record" not in text and "✂️" not in text
+
+
+def test_the_week_in_review_counts_the_desks_calls(db: Any, account: datetime) -> None:
+    saturday = account + timedelta(days=(5 - account.weekday()) % 7)
+    _snapshot(db, saturday - timedelta(minutes=5), 100_000, {"XLE": 30_000})
+    for i, outcome in enumerate(("right", "wrong")):
+        db.execute(
+            """INSERT INTO predictions (id, made_at, made_on, source, subject, benchmark,
+               direction, horizon_days, due_on, claim, resolved_at, outcome)
+               VALUES (?, now(), '2026-10-01', 'desk', 'XLE', 'SPY', 1, 30, '2026-10-31', 'c',
+                       ?, ?)""",
+            [f"d{i}", saturday - timedelta(days=1), outcome],
+        )
+    text = digest.compose_daily(db, saturday)
+    assert "• Claims scored: 1 right, 1 wrong" in text
+    assert "• The desk's calls among them: 1 right, 1 wrong" in text
+
+
 def test_a_long_gap_between_readings_is_named_by_its_date(db: Any) -> None:
     now = datetime(2026, 12, 4, 7, 0)
     _snapshot(db, now - timedelta(days=35), 100_000, {"XLE": 30_000})

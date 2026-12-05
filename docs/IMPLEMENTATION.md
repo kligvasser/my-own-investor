@@ -427,7 +427,10 @@ account-level risk control. The ranking still proposes; these layers decide.
   warning. Interactive twin: the `/weekly-desk` skill. Broker requests now time out
   after 60 seconds (ib_async waited forever when TWS lost its link to IBKR). Agent SDK
   0.2.190. The approval card shows the desk's number next to the rules' cut ("the
-  desk asked for 33.0%; the rules allow 30.0%"). Tests 333 → 348.
+  desk asked for 33.0%; the rules allow 30.0%"). On Telegram the report-ready message
+  names who made the plan (the desk and its model, or the fallback and why), marks the
+  rules' cuts and the desk's confidence per action, and gives the desk's scored record
+  next to the rules'; the week in review counts the desk's calls. Tests 333 → 350.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has

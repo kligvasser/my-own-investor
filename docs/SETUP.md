@@ -221,13 +221,15 @@ What arrives:
 | ⚠️ Notice | TWS login needed, suggestions not approved or armed, big moves, stale data | yes |
 | ✅ Done | orders placed, a failed job working again | yes |
 | 📈 Daily digest | each morning after the collection: account against the market, drawdown and ladder, movers, orders, what needs you, data health | silent |
-| The week | in the digest on the day before the sitting: the week against the market, orders, claims scored | silent |
-| 📋 Report ready | when the weekly report is built: its summary, the proposed actions, the risk position | yes |
+| The week | in the digest on the day before the sitting: the week against the market, orders, claims scored (and how many were the desk's) | silent |
+| 📋 Report ready | when the weekly report is built: who made the plan (the desk and its model, or the rules and why the desk did not), the desk's summary, the proposed actions with the desk's confidence and ✂️ where the rules cut what it asked for, the desk's record against the rules', the risk position | yes |
+| ⚠️ Desk fallback | the desk failed or its plan did not match the brief: the queue is the rules' plan | yes |
 | After the close | on a day orders were sent or are still waiting | yes |
 
 Settings in `config/settings.yaml`: `daily_digest`, `notify_amounts` (dollar amounts are
 left out unless this is true), `notify_attach_report` (also upload the weekly HTML
-report).
+report, which carries the desk's full analysis and its review of past calls; off by
+default because a bot chat is not end-to-end encrypted).
 
 A failing job alerts once, stays quiet while it keeps failing, and says when it works
 again; a data source alerts after two bad days in a row. Account numbers are masked in

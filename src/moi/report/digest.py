@@ -6,8 +6,10 @@
   carries a review of the week. One per day, however often it is asked for: the day is
   recorded before sending, so a crash or a timeout costs a digest instead of doubling
   one.
-- **Report ready.** Sent when the weekly report is built: its summary, the proposed
-  actions and the risk position, so the review can start before the Mac is open.
+- **Report ready.** Sent when the weekly report is built: who made the plan (the desk
+  or, when it failed, the rules), its summary, the proposed actions with the desk's
+  confidence and where the rules cut it, the desk's scored record against the rules',
+  and the risk position, so the review can start before the Mac is open.
 
 Messages use Telegram's HTML mode, so every value that comes from data goes through
 ``esc``. Dollar amounts are left out unless ``notify_amounts`` is on: percentages say
@@ -17,6 +19,7 @@ what happened, and a bot chat is not end-to-end encrypted.
 from __future__ import annotations
 
 import contextlib
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -34,6 +37,9 @@ log = get_logger(__name__)
 NEW_YORK = ZoneInfo("America/New_York")
 DIGEST_KEY = "digest_day"
 SUMMARY_KEY = "weekly_summary"  # the report's summary paragraph, kept for the message
+DESK_KEY = "weekly_desk"  # "desk|<model>", "fallback|<why>" or "" (rules only, by choice)
+DESK_SOURCE = "desk"  # the ledger source of the desk's calls (moi.desk.book)
+ASKED = re.compile(r"the desk asked for (\d+(?:\.\d+)?%)")
 MIN_GAP = timedelta(hours=18)  # two snapshots closer than this are the same day
 STALE_ACCOUNT = timedelta(hours=36)
 OLD_READING = timedelta(hours=20)  # older than this, the digest says when it was read
@@ -255,6 +261,9 @@ def _week_review(con: duckdb.DuckDBPyConnection, now: datetime) -> list[str]:
             f"• Claims scored: {claims.get('right', 0)} right, {claims.get('wrong', 0)} wrong, "
             f"{claims.get('wash', 0)} too close to call"
         )
+        desk = _record(con, since=since)
+        if desk[0] + desk[1]:
+            lines.append(f"• The desk's calls among them: {desk[0]} right, {desk[1]} wrong")
     day = WEEKDAYS[weekday_index(get_settings().weekly_day)].capitalize()
     lines.append(f"• {day}: log in to TWS and the new report builds itself")
     return lines
@@ -295,29 +304,74 @@ def send_daily(
     return True
 
 
+def _record(
+    con: duckdb.DuckDBPyConnection, *, desk: bool = True, since: datetime | None = None
+) -> tuple[int, int]:
+    """(right, wrong) among scored calls: the desk's, or everyone else's."""
+    row = con.execute(
+        f"""SELECT count(*) FILTER (WHERE outcome = 'right'),
+                   count(*) FILTER (WHERE outcome = 'wrong')
+            FROM predictions
+            WHERE source {"=" if desk else "!="} ? AND resolved_at >= ?""",
+        [DESK_SOURCE, since or datetime(1970, 1, 1)],
+    ).fetchone()
+    return (int(row[0] or 0), int(row[1] or 0)) if row else (0, 0)
+
+
+def _record_line(con: duckdb.DuckDBPyConnection) -> str:
+    """The desk's scored record next to the rules': is it earning its place?"""
+    right, wrong = _record(con)
+    if not right + wrong:
+        row = con.execute(
+            "SELECT count(*) FROM predictions WHERE source = ? AND resolved_at IS NULL",
+            [DESK_SOURCE],
+        ).fetchone()
+        return f"<b>Desk record</b>: no calls scored yet ({int(row[0]) if row else 0} running)"
+    line = f"<b>Desk record</b>: {right} of {right + wrong} right ({right / (right + wrong):.0%})"
+    r_right, r_wrong = _record(con, desk=False)
+    if r_right + r_wrong:
+        line += f" · rules {r_right / (r_right + r_wrong):.0%} of {r_right + r_wrong}"
+    return line
+
+
 def compose_ready(con: duckdb.DuckDBPyConnection) -> str | None:
     """The 'weekly report is ready' message, or None when nothing is proposed."""
     from moi.risk.engine import assess
     from moi.schedule.trade import queue_url
 
     rows = con.execute(
-        """SELECT action, ticker, current_weight, target_weight, thesis, week_end
+        """SELECT action, ticker, current_weight, target_weight, thesis, week_end, confidence
            FROM suggestions WHERE status = 'PENDING' ORDER BY action, ticker"""
     ).fetchall()
     if not rows:
         return None
     lines = [f"📋 <b>Weekly report ready</b> · week ending {rows[0][5]:%-d %b}"]
+    kind, _, detail = (get_control(con, DESK_KEY) or "").partition("|")
+    by_desk = kind == "desk"
+    if by_desk:
+        lines.append(f"🧠 Plan by the desk ({esc(detail)}), cut by the risk rules")
+    elif kind == "fallback":
+        why = detail if len(detail) <= 200 else detail[:200].rsplit(" ", 1)[0] + "…"
+        lines.append(f"⚙️ The rules' plan: the desk did not produce one ({esc(why)})")
     summary = (get_control(con, SUMMARY_KEY) or "").strip()
     if summary:
         if len(summary) > MAX_SUMMARY:
             summary = summary[:MAX_SUMMARY].rsplit(" ", 1)[0] + "…"
         lines += ["", esc(summary)]
     lines += ["", f"<b>Proposed ({len(rows)})</b>"]
-    for action, ticker, cw, tw, thesis, _week in rows[:MAX_ACTIONS]:
+    for action, ticker, cw, tw, thesis, _week, confidence in rows[:MAX_ACTIONS]:
         flag = " ⚠️ risk rule" if str(thesis or "").startswith("[RISK") else ""
+        if by_desk:
+            asked = ASKED.search(str(thesis or ""))
+            if asked:
+                flag += f" ✂️ desk asked {asked.group(1)}"
+            if confidence:
+                flag += f" · {esc(confidence)}"
         lines.append(f"• {esc(action)} {esc(ticker)} {cw or 0:.1%} → {tw or 0:.1%}{flag}")
     if len(rows) > MAX_ACTIONS:
         lines.append(f"• and {len(rows) - MAX_ACTIONS} more")
+    if by_desk:
+        lines += ["", _record_line(con)]
     risk = assess(con)
     ladder = "ladder off" if risk.exposure_cap >= 1 else f"ladder ON, cap {risk.exposure_cap:.0%}"
     lines += [
