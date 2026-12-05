@@ -44,9 +44,10 @@ MIN_GAP = timedelta(hours=18)  # two snapshots closer than this are the same day
 STALE_ACCOUNT = timedelta(hours=36)
 OLD_READING = timedelta(hours=20)  # older than this, the digest says when it was read
 MOVER = 0.015
-MAX_ACTIONS = 14
+MAX_ACTIONS = 24  # a full exit of the sleeve plus the core's entries still fits
 MAX_BREACHES = 4
-MAX_SUMMARY = 900
+MAX_SUMMARY = 1500  # the desk's summary is at most 200 words
+BOLD = re.compile(r"\*\*(.+?)\*\*")
 
 
 @dataclass(frozen=True)
@@ -140,7 +141,8 @@ def _account_lines(con: duckdb.DuckDBPyConnection, now: datetime) -> list[str]:
     risk = assess(con)
     ladder = "ladder off" if risk.exposure_cap >= 1 else f"ladder ON, cap {risk.exposure_cap:.0%}"
     lines.append(
-        f"<b>Risk</b>: {risk.drawdown:.1%} below the high · {ladder} · invested {risk.invested:.0%}"
+        f"<b>Risk</b>: {abs(risk.drawdown):.1%} below the high · {ladder} · "
+        f"invested {risk.invested:.0%}"
     )
     lines += [f"🆘 {esc(breach)}" for breach in risk.breaches[:MAX_BREACHES]]
     return lines
@@ -304,6 +306,15 @@ def send_daily(
     return True
 
 
+def _summary_html(summary: str) -> str:
+    """The report's summary for Telegram: cut to length, escaped, markdown bold kept as bold."""
+    if len(summary) > MAX_SUMMARY:
+        summary = summary[:MAX_SUMMARY].rsplit(" ", 1)[0] + "…"
+    # Escape first, so nothing the summary carries can open a tag; then bold, then drop a
+    # marker the cut left without its pair.
+    return BOLD.sub(r"<b>\1</b>", esc(summary)).replace("**", "")
+
+
 def _record(
     con: duckdb.DuckDBPyConnection, *, desk: bool = True, since: datetime | None = None
 ) -> tuple[int, int]:
@@ -355,9 +366,7 @@ def compose_ready(con: duckdb.DuckDBPyConnection) -> str | None:
         lines.append(f"⚙️ The rules' plan: the desk did not produce one ({esc(why)})")
     summary = (get_control(con, SUMMARY_KEY) or "").strip()
     if summary:
-        if len(summary) > MAX_SUMMARY:
-            summary = summary[:MAX_SUMMARY].rsplit(" ", 1)[0] + "…"
-        lines += ["", esc(summary)]
+        lines += ["", _summary_html(summary)]
     lines += ["", f"<b>Proposed ({len(rows)})</b>"]
     for action, ticker, cw, tw, thesis, _week, confidence in rows[:MAX_ACTIONS]:
         flag = " ⚠️ risk rule" if str(thesis or "").startswith("[RISK") else ""
@@ -376,7 +385,7 @@ def compose_ready(con: duckdb.DuckDBPyConnection) -> str | None:
     ladder = "ladder off" if risk.exposure_cap >= 1 else f"ladder ON, cap {risk.exposure_cap:.0%}"
     lines += [
         "",
-        f"<b>Risk</b>: {risk.drawdown:.1%} below the high · {ladder}",
+        f"<b>Risk</b>: {abs(risk.drawdown):.1%} below the high · {ladder}",
         f"Approve and arm on the Mac: {queue_url()}",
     ]
     return "\n".join(lines)

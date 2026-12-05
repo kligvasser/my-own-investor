@@ -122,6 +122,13 @@ def test_the_desk_decides_and_the_rules_cut(db: Any, stubs: dict[str, Any]) -> N
     assert undecided == []
 
 
+def test_an_interactive_plan_can_name_its_model() -> None:
+    raw = _book(_entry("BBB", 0.04))
+    assert parse_book(raw).model is None
+    assert parse_book({**raw, "model": " claude-fable-5-2 <b>"}).model == "claude-fable-5-2 b"
+    assert parse_book({**raw, "model": 7}).model is None
+
+
 def test_a_stop_stands_whatever_the_desk_wants(db: Any, stubs: dict[str, Any]) -> None:
     from datetime import timedelta
 

@@ -491,6 +491,31 @@ def test_report_ready_names_the_desk_its_cuts_and_its_record(db: Any, bot: _Bot)
     assert "Desk record" not in text and "✂️" not in text
 
 
+def test_the_summary_keeps_its_bold_and_fits(db: Any) -> None:
+    text = digest._summary_html("**Risk <state>.** Fine & calm.")
+    assert text == "<b>Risk &lt;state&gt;.</b> Fine &amp; calm."
+    long = "**Lesson.** " + "word " * 400 + "**never closed"
+    out = digest._summary_html(long)
+    assert len(out) < digest.MAX_SUMMARY + 20 and "**" not in out and out.endswith("…")
+    assert out.count("<b>") == out.count("</b>") == 1
+
+
+def test_a_drawdown_reads_as_a_distance_below_the_high(
+    db: Any, account: datetime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from moi.risk import engine
+
+    real = engine.assess
+
+    def lower(con: Any, *a: Any, **k: Any) -> Any:
+        report = real(con, *a, **k)
+        report.drawdown = -0.025
+        return report
+
+    monkeypatch.setattr(engine, "assess", lower)
+    assert "<b>Risk</b>: 2.5% below the high" in digest.compose_daily(db, account)
+
+
 def test_the_week_in_review_counts_the_desks_calls(db: Any, account: datetime) -> None:
     saturday = account + timedelta(days=(5 - account.weekday()) % 7)
     _snapshot(db, saturday - timedelta(minutes=5), 100_000, {"XLE": 30_000})

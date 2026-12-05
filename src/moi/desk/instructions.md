@@ -99,7 +99,8 @@ they bear on your plan, and say so when you go against them.
       "claim": {"benchmark": "SPY", "direction": "beat", "horizon_days": 30}
     }
   ],
-  "holdings_review": {"NVT": "EXIT — one line on why, and whether the signals agree with the rule"}
+  "holdings_review": {"NVT": "EXIT — one line on why, and whether the signals agree with the rule"},
+  "model": "optional, interactive mode only: the model id you are running on"
 }
 ```
 

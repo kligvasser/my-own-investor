@@ -34,6 +34,13 @@ def _isolated_state_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(notify, "ALERT_LOG", tmp_path / "alerts.log")
     monkeypatch.setattr(health, "STATE_FILE", tmp_path / "job_health.json")
 
+    # Tests start with no bot whatever the developer's .env holds; the ``bot`` fixture
+    # configures a fake one.
+    from moi.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "telegram_bot_token", None)
+    monkeypatch.setattr(get_settings(), "telegram_chat_id", None)
+
     def no_network(url: str, **_: object) -> None:
         raise AssertionError("tests never reach Telegram")
 

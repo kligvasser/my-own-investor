@@ -149,7 +149,16 @@ def parse_book(raw: Any) -> DeskBook:
         review=review,
         entries=entries,
         holdings_review={str(k).upper(): str(v) for k, v in review_raw.items()},
+        model=_model(raw.get("model")),
     )
+
+
+def _model(raw: Any) -> str | None:
+    """The model an interactive run names itself as (the scheduled run fills it in)."""
+    if not isinstance(raw, str):
+        return None
+    name = "".join(c for c in raw.strip() if c.isalnum() or c in "-._ ")[:60]
+    return name or None
 
 
 def load_book(folder: Path) -> DeskBook:

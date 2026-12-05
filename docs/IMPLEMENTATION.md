@@ -430,7 +430,10 @@ account-level risk control. The ranking still proposes; these layers decide.
   desk asked for 33.0%; the rules allow 30.0%"). On Telegram the report-ready message
   names who made the plan (the desk and its model, or the fallback and why), marks the
   rules' cuts and the desk's confidence per action, and gives the desk's scored record
-  next to the rules'; the week in review counts the desk's calls. Tests 333 → 350.
+  next to the rules'; the week in review counts the desk's calls. After the first real
+  run: the summary keeps its bold and is no longer cut short, a full exit fits in the
+  action list, the drawdown reads as a distance (no minus sign), an interactive plan
+  names its model, and tests ignore the developer's own bot. Tests 333 → 353.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has
