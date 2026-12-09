@@ -470,6 +470,31 @@ account-level risk control. The ranking still proposes; these layers decide.
 - [x] **Sitting early** (2026-12-05): `moi weekly --early` names the report already
   built as the coming sitting day's, once, so the scheduled routine does not rebuild it
   and void the approvals (`schedule/sitting.py` `hold_early`). Tests 389 → 390.
+- [x] **Price history survives a split, and a forming bar is not a close** (2026-12-07):
+  a price source that is part-way through restating a split can answer a full refetch
+  with a few days. The collector took that for the restated history and replaced the
+  stored one with it. Now a refetch shorter than 90% of what is stored never replaces
+  it: when every overlapping close differs by one factor and the factor is a split's
+  (a whole number or a half, forward or reverse), the stored history is rescaled and
+  only new dates are added; otherwise the ticker is left alone and reported as failed
+  (`ingest/prices.py` `heal_diverged`, `split_factor`). The collector also drops the bar
+  of a New York session that has not closed (before 16:30 there), so a refresh during
+  market hours cannot store a moving price as a close. The trading job treats a broker
+  that connects and then does not answer (a timeout) like a broker that is down: one
+  message, try again next hour. The daily digest's risk check uses the digest's own
+  clock. Tests 390 → 395.
+- [x] **An order the broker has not acknowledged is not recorded as sent** (2026-12-07):
+  TWS can hold an API order without sending it on (a confirmation it is waiting for, a
+  read-only login). The executor journaled such an order as submitted, marked its
+  suggestion executed and went on to the next one. Now an order with no permId after
+  the wait is recorded as `unknown` when TWS has said nothing, or as an `error` with
+  the broker's reason when it was turned down; the suggestion stays approved, the batch
+  stops at that order, and the line goes out as an SOS message
+  (`execute/executor.py` `UNACKNOWLEDGED`, `TURNED_DOWN`). `moi orders --resolve ID
+  --as unsent` closes an order that never reached the broker and puts its approval
+  back for the next run. An order released late in TWS and filled is found through its
+  executions: a completed order comes back without its order id, its shares or its
+  price, and the executions carry all three (`_executions`). Tests 395 → 400.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has

@@ -39,6 +39,8 @@ class _FakeIB:
         self.placed: list[tuple[str, str, float, str]] = []
         self.cash = NET_LIQ
         self.statuses: dict[int, str] = {}  # permId -> broker status
+        self.completed: list[Any] = []
+        self.executions: list[Any] = []
 
     def managedAccounts(self) -> list[str]:
         return ["U9999999"]
@@ -77,7 +79,10 @@ class _FakeIB:
         ]
 
     def reqCompletedOrders(self, apiOnly: bool = False) -> list[Any]:
-        return []
+        return self.completed
+
+    def reqExecutions(self) -> list[Any]:
+        return self.executions
 
 
 @pytest.fixture()
@@ -313,6 +318,61 @@ def test_a_lapsed_order_outside_the_armed_batch_is_not_retried(db: Any, live: _F
     live.statuses = {perm: "Cancelled" for perm in live.statuses}
     sync_fills(db, retry=(), session_end=datetime.now() + timedelta(hours=1))
     assert _status(db, sid) == ("cancelled", "EXECUTED")
+
+
+def test_an_order_released_late_and_filled_is_found_by_its_executions(
+    db: Any, live: _FakeIB
+) -> None:
+    """TWS held the order, so the journal has no permId; it was released by hand and
+    filled. The completed order carries no order id, shares or price: its executions do."""
+    sid = _suggest(db, "AAA")
+    arm(db, KEY)
+    execute_approved(db, armed=True)
+    order_id, perm = db.execute("SELECT ib_order_id, perm_id FROM orders").fetchone()
+    db.execute("UPDATE orders SET perm_id = NULL, status = 'unknown'")
+    live.statuses = {}
+    live.completed = [
+        SimpleNamespace(
+            order=SimpleNamespace(orderId=0, permId=perm),
+            orderStatus=SimpleNamespace(status="Filled", filled=0.0, avgFillPrice=0.0),
+        )
+    ]
+    live.executions = [
+        SimpleNamespace(
+            contract=SimpleNamespace(symbol="AAA"),
+            execution=SimpleNamespace(orderId=order_id, permId=perm, shares=shares, price=price),
+        )
+        for shares, price in ((2.0, 91.0), (2.0, 92.0))
+    ]
+
+    lines = sync_fills(db)
+    assert lines == ["AAA: FILLED @ 91.5"]
+    row = db.execute("SELECT status, perm_id, filled_qty, fill_price FROM orders").fetchone()
+    assert row == ("filled", perm, 4.0, 91.5)
+    assert _status(db, sid)[0] == "filled"
+
+
+def test_an_execution_for_another_symbol_is_not_this_order(db: Any, live: _FakeIB) -> None:
+    _suggest(db, "AAA")
+    arm(db, KEY)
+    execute_approved(db, armed=True)
+    order_id, perm = db.execute("SELECT ib_order_id, perm_id FROM orders").fetchone()
+    db.execute("UPDATE orders SET perm_id = NULL, status = 'unknown'")
+    live.statuses = {}
+    live.completed = [
+        SimpleNamespace(
+            order=SimpleNamespace(orderId=0, permId=perm),
+            orderStatus=SimpleNamespace(status="Filled", filled=0.0, avgFillPrice=0.0),
+        )
+    ]
+    live.executions = [
+        SimpleNamespace(
+            contract=SimpleNamespace(symbol="ZZZ"),
+            execution=SimpleNamespace(orderId=order_id, permId=perm, shares=1.0, price=10.0),
+        )
+    ]
+    assert "no broker state found" in sync_fills(db)[0]
+    assert db.execute("SELECT status FROM orders").fetchone() == ("unknown",)
 
 
 def test_a_broker_rejection_is_not_retried(db: Any, live: _FakeIB) -> None:
@@ -643,7 +703,7 @@ def test_last_weeks_report_does_not_count_as_this_weeks(
 ) -> None:
     from moi.db import set_control
 
-    set_control(db, sitting.READY_KEY, (datetime.now() - timedelta(days=8)).isoformat())
+    set_control(db, sitting.READY_KEY, (SITTING_DAY - timedelta(days=8)).isoformat())
     sitting_env["reachable"] = True
     assert _sit(sitting_env) == "ready"
 

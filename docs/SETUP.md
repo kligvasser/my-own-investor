@@ -242,6 +242,12 @@ An order stuck as `submitted` or `unknown` for a day raises an SOS. Run
 `moi orders --sync` with TWS up; if TWS has no record of it, check the account and
 settle it with `moi orders --resolve ORDER_ID --as cancelled` (or `--as filled`).
 `moi orders` lists the ids.
+An `UNKNOWN` line means TWS took an order and did not send it on: look at TWS for a
+confirmation it is waiting for, a read-only login, or the API settings ("Read-Only
+API" off, "Bypass Order Precautions for API Orders" on). The batch stops at that order.
+If you release the order in TWS, the next run picks it up. If TWS has no trace of it,
+`moi orders --resolve ORDER_ID --as unsent` puts its approval back and the next run
+sends it again.
 
 Notifications always go to `data/alerts.log` and a desktop banner; Telegram is added
 when its token is set.

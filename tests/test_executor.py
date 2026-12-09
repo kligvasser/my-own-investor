@@ -268,8 +268,9 @@ def test_decide_revoke_blocked_once_order_exists(db) -> None:
 # execute_approved end-to-end (broker mocked)
 # --------------------------------------------------------------------------- #
 class _FakeIB:
-    def __init__(self, *, explode_after_place: bool = False) -> None:
+    def __init__(self, *, explode_after_place: bool = False, answer: str = "Submitted") -> None:
         self.explode_after_place = explode_after_place
+        self.answer = answer  # the broker's first word on an order
         self.placed: list = []
         self.accounts_used: list = []
 
@@ -294,8 +295,8 @@ class _FakeIB:
         if self.explode_after_place:
             raise RuntimeError("socket dropped after transmit")
         return SimpleNamespace(
-            order=SimpleNamespace(orderId=7, permId=4242),
-            orderStatus=SimpleNamespace(status="Submitted"),
+            order=SimpleNamespace(orderId=7, permId=4242 if self.answer == "Submitted" else 0),
+            orderStatus=SimpleNamespace(status=self.answer),
         )
 
 
@@ -350,6 +351,56 @@ def test_execute_approved_post_placement_failure_is_unknown(db, fake_ib) -> None
     assert journaled_today(db) > 0  # still consumes daily budget
     # The suggestion stays APPROVED but is blocked from the work list.
     assert execute_approved(db) == ["nothing approved to execute"]
+
+
+def test_an_order_tws_never_acknowledged_is_not_recorded_as_sent(db, fake_ib) -> None:
+    """TWS can take an order and pass nothing on (a dialog, a login that cannot trade)."""
+    fake_ib["ib"] = _FakeIB(answer="PendingSubmit")
+    first = _seed(db, status="PENDING")
+    second = _seed(db, ticker="CRDO", status="PENDING")
+    assert decide(db, first, "APPROVED") and decide(db, second, "APPROVED")
+
+    results = execute_approved(db)
+
+    assert sum(r.startswith("UNKNOWN") for r in results) == 1
+    assert not any(r.startswith("SUBMITTED") for r in results)
+    assert len(fake_ib["ib"].placed) == 1  # no second order to a broker that is not answering
+    rows = db.execute("SELECT status, detail FROM orders").fetchall()
+    assert rows == [("unknown", "not acknowledged by the broker")]
+    assert {s for (s,) in db.execute("SELECT status FROM suggestions").fetchall()} == {
+        "APPROVED"
+    }  # nothing is marked as done
+    assert journaled_today(db) > 0  # counted, and its ticker is not sent twice
+
+
+def test_an_order_the_broker_turns_down_is_tried_again(db, fake_ib) -> None:
+    fake_ib["ib"] = _FakeIB(answer="Cancelled")
+    sid = _seed(db, status="PENDING")
+    assert decide(db, sid, "APPROVED")
+
+    results = execute_approved(db)
+
+    assert any(r.startswith("ERROR ALAB: the broker turned the order down") for r in results)
+    assert db.execute("SELECT status FROM orders").fetchall() == [("error",)]
+    assert db.execute("SELECT status FROM suggestions").fetchone()[0] == "APPROVED"
+    assert journaled_today(db) == 0  # nothing went out: the daily cap is untouched
+    fake_ib["ib"] = _FakeIB()  # the cause is fixed: the next run sends it
+    assert any(r.startswith("SUBMITTED BUY 50 ALAB") for r in execute_approved(db))
+
+
+def test_an_order_that_never_reached_the_broker_can_go_out_again(db, fake_ib) -> None:
+    from moi.execute.executor import resolve_order
+
+    sid = _seed(db, status="PENDING")
+    assert decide(db, sid, "APPROVED")
+    execute_approved(db)  # journaled as sent, suggestion EXECUTED
+    (order_id,) = db.execute("SELECT order_id FROM orders").fetchone()
+
+    said = resolve_order(db, order_id, "unsent")
+
+    assert "marked never sent" in said and "approved again" in said
+    assert db.execute("SELECT status FROM suggestions").fetchone()[0] == "APPROVED"
+    assert any(r.startswith("SUBMITTED BUY 50 ALAB") for r in execute_approved(db))
 
 
 def test_readonly_setting_blocks_execution(db, fake_ib, monkeypatch) -> None:
@@ -626,7 +677,7 @@ def test_an_order_the_broker_never_saw_can_be_resolved_by_hand(db) -> None:
         """INSERT INTO orders (order_id, suggestion_id, created_at, ticker, side, quantity,
            est_value, status) VALUES ('o9', 's9', now(), 'X', 'BUY', 1, 100, 'unknown')"""
     )
-    with pytest.raises(SafetyError, match="cancelled' or 'filled"):
+    with pytest.raises(SafetyError, match="'cancelled', 'filled' or 'unsent'"):
         resolve_order(db, "o9", "gone")
     assert "marked cancelled" in resolve_order(db, "o9", "cancelled")
     with pytest.raises(SafetyError, match="already cancelled"):

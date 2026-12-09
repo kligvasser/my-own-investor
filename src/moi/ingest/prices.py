@@ -8,7 +8,8 @@ into ``prices_daily`` keyed by ``(ticker, date)`` — re-running never duplicate
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import duckdb
 
@@ -194,6 +195,92 @@ def tracked_tickers(con: duckdb.DuckDBPyConnection) -> list[str]:
 
 
 DIVERGENCE_TOLERANCE = 0.005  # overlap close mismatch beyond 0.5% → retro-adjustment
+SHORT_HISTORY = 0.9  # a refetch with under 90% of the stored bars is not a full history
+NEW_YORK = ZoneInfo("America/New_York")
+SESSION_SETTLED = time(16, 30)  # New York: from here today's bar is a close
+
+
+def unfinished_session(now: datetime | None = None) -> date | None:
+    """Today's New York date while its bar is still forming, else None.
+
+    A bar fetched during the session is a price, not a close: stored, it would move the
+    stops and the momentum figures, and the next refresh would read the real close as a
+    restated history.
+    """
+    now = (now or datetime.now(NEW_YORK)).astimezone(NEW_YORK)
+    return now.date() if now.time() < SESSION_SETTLED else None
+
+
+def split_factor(old_new: list[tuple[float, float]]) -> float | None:
+    """The one factor a split would put between stored and refetched closes, else None.
+
+    Every overlapping close must move by the same factor, and the factor must be a
+    split's: a whole number or a half (2, 3, 1.5, ...), forward or reverse.
+    """
+    ratios = sorted(new / old for old, new in old_new if old and new)
+    if not ratios:
+        return None
+    factor = ratios[len(ratios) // 2]
+    if any(abs(r / factor - 1) > DIVERGENCE_TOLERANCE for r in ratios):
+        return None
+    size = max(factor, 1 / factor)
+    nearest = round(size * 2) / 2
+    if nearest < 1.5 or abs(size / nearest - 1) > DIVERGENCE_TOLERANCE:
+        return None
+    return factor
+
+
+def rescale_history(con: duckdb.DuckDBPyConnection, ticker: str, factor: float) -> None:
+    """Restate a stored history for a split: prices by the factor, volume against it."""
+    con.execute(
+        "UPDATE prices_daily SET open = open * ?, high = high * ?, low = low * ?, "
+        "close = close * ?, adj_close = adj_close * ?, volume = CAST(volume / ? AS BIGINT) "
+        "WHERE ticker = ?",
+        [factor, factor, factor, factor, factor, factor, ticker],
+    )
+
+
+def heal_diverged(
+    con: duckdb.DuckDBPyConnection,
+    rows: list[PriceRow],
+    healed: list[PriceRow],
+    diverged: set[str],
+) -> tuple[list[PriceRow], list[str]]:
+    """Bring restated tickers in line. Returns (rows to upsert, tickers left as they were).
+
+    A full refetch replaces the stored history. A source that is still restating a split
+    can answer with a few days only: replacing would throw the history away, so the
+    stored bars are rescaled by the split's factor instead and only new dates are added.
+    When the mismatch is not a split's, the ticker is left untouched and reported.
+    """
+    out = [r for r in rows if r.ticker not in diverged]
+    unhealed: list[str] = []
+    for ticker in sorted(diverged):
+        full = [r for r in healed if r.ticker == ticker]
+        stored: dict[date, float] = dict(
+            con.execute(
+                "SELECT date, close FROM prices_daily WHERE ticker = ? AND close IS NOT NULL",
+                [ticker],
+            ).fetchall()
+        )
+        if len(full) >= SHORT_HISTORY * len(stored):
+            con.execute("DELETE FROM prices_daily WHERE ticker = ?", [ticker])
+            out += full
+            continue
+        fresh = [r for r in rows if r.ticker == ticker]
+        factor = split_factor(
+            [(stored[r.date], r.close) for r in fresh if r.date in stored and r.close]
+        )
+        if factor is None:
+            log.warning(
+                "price_history_unhealed", ticker=ticker, refetched=len(full), stored=len(stored)
+            )
+            unhealed.append(ticker)
+            continue
+        log.warning("price_history_rescaled", ticker=ticker, factor=round(factor, 4))
+        rescale_history(con, ticker, factor)
+        out += [r for r in fresh if r.date not in stored]
+    return out, unhealed
 
 
 def full_window_start(years: int, today: date | None = None) -> date:
@@ -259,7 +346,9 @@ def collect_prices(
 
     Incremental by default with a per-ticker 7-day overlap; when the overlap disagrees
     with stored closes (split/dividend restatement) the ticker's whole history is
-    refetched and replaced. ``full=True`` refetches everything.
+    refetched and replaced, or rescaled when the source has only a few days to give
+    (:func:`heal_diverged`). ``full=True`` refetches everything. A bar for a session
+    that has not closed is never stored.
 
     Args:
         source: "yfinance" (default, no gateway needed) or "ibkr" (requires connection).
@@ -270,6 +359,7 @@ def collect_prices(
     end = date.today()
     full_start = full_window_start(years, end)
 
+    forming = unfinished_session()
     with track_run(con, job="collect.prices") as run:
         if source == "ibkr":
             from moi.ingest.ibkr import ib_connection
@@ -290,19 +380,16 @@ def collect_prices(
                 failed += f
             # Heal retroactive adjustments: replace the full history of any ticker
             # whose overlap window no longer matches what we stored.
+            rows = [r for r in rows if r.date != forming]
             diverged = diverged_tickers(con, rows)
             if diverged:
                 log.warning("price_series_diverged", tickers=sorted(diverged))
-                healed, f2 = fetch_yfinance(sorted(diverged), full_start, end)
-                ok_healed = {r.ticker for r in healed}
-                if ok_healed:
-                    ph = ", ".join("?" for _ in ok_healed)
-                    con.execute(
-                        f"DELETE FROM prices_daily WHERE ticker IN ({ph})", sorted(ok_healed)
-                    )
-                rows = [r for r in rows if r.ticker not in ok_healed] + healed
-                failed += f2
+                healed, _ = fetch_yfinance(sorted(diverged), full_start, end)
+                healed = [r for r in healed if r.date != forming]
+                rows, unhealed = heal_diverged(con, rows, healed, diverged)
+                failed += unhealed
 
+        rows = [r for r in rows if r.date != forming]
         before = int(scalar(con, "SELECT count(*) FROM prices_daily"))
         processed = upsert_prices(con, rows)
         new_rows = int(scalar(con, "SELECT count(*) FROM prices_daily")) - before

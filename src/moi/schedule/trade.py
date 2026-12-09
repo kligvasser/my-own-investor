@@ -141,9 +141,9 @@ def _nudge_unarmed(con: duckdb.DuckDBPyConnection) -> None:
 def _send_armed(con: duckdb.DuckDBPyConnection) -> list[str]:
     try:
         lines = execute_approved(con, armed=True)
-    except (SafetyError, ConnectionError) as exc:
-        # The whole batch is held up (kill switch, broker down, placement off): say so
-        # once a day, not once an hour.
+    except (SafetyError, ConnectionError, TimeoutError) as exc:
+        # The whole batch is held up (kill switch, broker down or not answering, placement
+        # off): say so once a day, not once an hour.
         log.warning("armed_run_blocked", reason=str(exc)[:200])
         send_once(
             con,

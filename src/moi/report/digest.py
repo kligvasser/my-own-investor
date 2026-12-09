@@ -138,7 +138,7 @@ def _account_lines(con: duckdb.DuckDBPyConnection, now: datetime) -> list[str]:
     if now - latest.at > OLD_READING:
         lines[-1] += f" · as of {latest.at:%a %H:%M}"
 
-    risk = assess(con)
+    risk = assess(con, now=now)
     ladder = "ladder off" if risk.exposure_cap >= 1 else f"ladder ON, cap {risk.exposure_cap:.0%}"
     lines.append(
         f"<b>Risk</b>: {abs(risk.drawdown):.1%} below the high · {ladder} · "

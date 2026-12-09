@@ -59,6 +59,11 @@ from moi.runlog import new_run_id
 log = get_logger(__name__)
 
 SLIPPAGE_GUARD = 0.01  # limit price: last close ±1%
+# What the broker's first answer to an order can be. No durable id and still pending:
+# TWS has not passed it on (it may be holding it behind a dialog, or the login cannot
+# trade). No durable id and already ended: the broker turned it down.
+UNACKNOWLEDGED = ("", "PendingSubmit", "ApiPending")
+TURNED_DOWN = ("Cancelled", "ApiCancelled", "Inactive")
 STOP_SLIPPAGE = 0.05  # a stop exit must fill: its limit sits this far under the last close
 MAX_PRICE_AGE_DAYS = 7  # refuse to size an order from a close older than this
 # The stored close against the broker's own price for a position: further apart than
@@ -458,6 +463,8 @@ def sync_fills(
             log.warning("completed_orders_unavailable", error=str(exc)[:120])
         by_perm = {t.order.permId: t for t in trades if t.order.permId}
         by_order_id = {t.order.orderId: t for t in trades if t.order.orderId}
+        executed = _executions(ib)
+        executed_by_order = {(e.symbol, e.order_id): e for e in executed.values() if e.order_id}
 
         for order_id, perm_id, ib_order_id, ticker, created_at, suggestion_id, qty in open_rows:
             trade = by_perm.get(perm_id) if perm_id else None
@@ -468,6 +475,11 @@ def sync_fills(
                 contract = getattr(candidate, "contract", None)
                 if candidate is not None and getattr(contract, "symbol", ticker) == ticker:
                     trade = candidate
+            if trade is None and ib_order_id and not perm_id:
+                # A completed order comes back without its order id. One journaled before
+                # its permId was known is found through its executions, which carry both.
+                done = executed_by_order.get((ticker, ib_order_id))
+                trade = by_perm.get(done.perm_id) if done is not None else None
             if trade is None:
                 age_h = (datetime.now() - created_at).total_seconds() / 3600
                 stuck = " — STUCK: check TWS, then `moi orders --resolve` it" if age_h > 24 else ""
@@ -483,13 +495,18 @@ def sync_fills(
             st = trade.orderStatus
             filled = float(getattr(st, "filled", 0) or 0)
             price = st.avgFillPrice or None
+            # A completed order reports neither its shares nor its price: its executions do.
+            fills = executed.get(trade.order.permId)
+            if fills is not None:
+                filled = filled or fills.shares
+                price = price or fills.price
             if st.status == "Filled":
                 con.execute(
                     """UPDATE orders SET status = 'filled', filled_at = ?, fill_price = ?,
                        filled_qty = ?, detail = ? WHERE order_id = ?""",
                     [datetime.now(), price, filled or qty, st.status, order_id],
                 )
-                results.append(f"{ticker}: FILLED @ {st.avgFillPrice}")
+                results.append(f"{ticker}: FILLED @ {price if price is not None else '?'}")
                 continue
             if st.status not in ("Cancelled", "ApiCancelled", "Inactive"):
                 results.append(f"{ticker}: still {st.status}")
@@ -537,24 +554,85 @@ def resolve_order(con: duckdb.DuckDBPyConnection, order_id: str, outcome: str) -
 
     Without this, an order journaled as sent that never reached the broker (or whose
     record TWS no longer returns) blocks its ticker for every later week.
+
+    ``unsent`` is for an order that never reached the broker while its approval still
+    stands: the order is closed as an ``error`` (it frees the daily cap) and its
+    suggestion goes back to approved, so the next run sends it. ``cancelled`` closes the
+    order and sends nothing again.
     """
     outcome = outcome.strip().lower()
-    if outcome not in ("cancelled", "filled"):
-        raise SafetyError("an order can be resolved as 'cancelled' or 'filled'")
+    if outcome not in ("cancelled", "filled", "unsent"):
+        raise SafetyError("an order can be resolved as 'cancelled', 'filled' or 'unsent'")
     row = con.execute("SELECT ticker, status FROM orders WHERE order_id = ?", [order_id]).fetchone()
     if row is None:
         raise SafetyError(f"no order {order_id!r}")
     ticker, status = str(row[0]), str(row[1])
     if status not in ("submitted", "unknown"):
         raise SafetyError(f"order {order_id} is already {status}")
+    stored = "error" if outcome == "unsent" else outcome
     con.execute(
-        """UPDATE orders SET status = ?, detail = 'resolved by hand',
+        """UPDATE orders SET status = ?, detail = ?,
            filled_at = CASE WHEN ? = 'filled' THEN ? ELSE filled_at END
            WHERE order_id = ?""",
-        [outcome, outcome, datetime.now(), order_id],
+        [
+            stored,
+            "resolved by hand" + (": never reached the broker" if outcome == "unsent" else ""),
+            outcome,
+            datetime.now(),
+            order_id,
+        ],
     )
+    again = ""
+    if outcome == "unsent":
+        con.execute(
+            """UPDATE suggestions SET status = 'APPROVED'
+               WHERE status = 'EXECUTED'
+                 AND id = (SELECT suggestion_id FROM orders WHERE order_id = ?)""",
+            [order_id],
+        )
+        again = "; its suggestion is approved again and goes out at the next run"
     log.warning("order_resolved_by_hand", order_id=order_id, ticker=ticker, outcome=outcome)
-    return f"{ticker}: order {order_id} marked {outcome}"
+    said = "never sent" if outcome == "unsent" else stored
+    return f"{ticker}: order {order_id} marked {said}{again}"
+
+
+@dataclass(frozen=True)
+class Executed:
+    """What the broker executed of one order: its ids, the shares and their average price."""
+
+    symbol: str
+    order_id: int
+    perm_id: int
+    shares: float
+    price: float | None
+
+
+def _executions(ib: Any) -> dict[int, Executed]:
+    """This session's executions, summed per order and keyed by permId.
+
+    Empty when the broker cannot list them: the caller then matches on what it has.
+    """
+    try:
+        fills = list(ib.reqExecutions())
+    except Exception as exc:
+        log.warning("executions_unavailable", error=str(exc)[:120])
+        return {}
+    totals: dict[int, tuple[str, int, float, float]] = {}
+    for fill in fills:
+        ex = fill.execution
+        if not ex.permId:
+            continue
+        _, _, shares, cost = totals.get(ex.permId, ("", 0, 0.0, 0.0))
+        totals[ex.permId] = (
+            str(fill.contract.symbol),
+            int(ex.orderId or 0),
+            shares + float(ex.shares),
+            cost + float(ex.shares) * float(ex.price),
+        )
+    return {
+        perm: Executed(symbol, order_id, perm, shares, cost / shares if shares else None)
+        for perm, (symbol, order_id, shares, cost) in totals.items()
+    }
 
 
 LATE_CANCEL = timedelta(minutes=2)  # a cancel this close to the bell is the close itself
@@ -821,6 +899,17 @@ def execute_approved(
                 results.append(f"REFUSED {plan.ticker}: {held_up[plan.ticker]}")
         plans = [p for p in plans if p.ticker not in held_up]
 
+        # What the broker says about an order arrives on its error channel, keyed by the
+        # order's id: kept, so a refusal is journaled with its reason.
+        said: dict[int, str] = {}
+
+        def heard(req_id: int, code: int, message: str, *_rest: object) -> None:
+            said[int(req_id)] = f"{code}: {message}"[:200]
+
+        errors = getattr(ib, "errorEvent", None)
+        if errors is not None:
+            errors += heard
+
         # Phase 2: journal + place, re-checking the kill switch before every order.
         for plan in plans:
             if kill_switch_on(con):
@@ -845,6 +934,49 @@ def execute_approved(
                     if trade.order.permId:
                         break
                     ib.sleep(0.5)
+                answer = str(trade.orderStatus.status or "")
+                reason = said.get(int(trade.order.orderId or 0), "")
+                if not trade.order.permId and answer in TURNED_DOWN:
+                    # Nothing is live at the broker, so this is a clean 'error': the
+                    # suggestion stays approved and is tried again at the next run. The
+                    # rest of the batch would meet the same refusal, so it waits too.
+                    con.execute(
+                        "UPDATE orders SET status = 'error', ib_order_id = ?, detail = ? "
+                        "WHERE order_id = ?",
+                        [
+                            trade.order.orderId,
+                            f"turned down by the broker: {reason or answer}",
+                            order_id,
+                        ],
+                    )
+                    results.append(
+                        f"ERROR {plan.ticker}: the broker turned the order down "
+                        f"({reason or answer}) — nothing was sent, and the batch stops here"
+                    )
+                    log.warning("order_turned_down", ticker=plan.ticker, reason=reason or answer)
+                    break
+                if not trade.order.permId and answer in UNACKNOWLEDGED:
+                    # It may still be sitting in TWS: 'unknown' keeps it counted and keeps
+                    # its ticker from being sent twice. No further order goes to a broker
+                    # that is not answering.
+                    con.execute(
+                        "UPDATE orders SET status = 'unknown', ib_order_id = ?, detail = ? "
+                        "WHERE order_id = ?",
+                        [
+                            trade.order.orderId,
+                            "not acknowledged by the broker" + (f" ({reason})" if reason else ""),
+                            order_id,
+                        ],
+                    )
+                    results.append(
+                        f"UNKNOWN {plan.ticker}: TWS did not acknowledge the order"
+                        + (f" ({reason})" if reason else "")
+                        + " — it is not at the broker unless TWS is holding it for you. Check "
+                        "TWS (a dialog, a read-only login, the API settings), then "
+                        "`moi orders --resolve`. The batch stops here"
+                    )
+                    log.warning("order_unacknowledged", ticker=plan.ticker, reason=reason)
+                    break
                 con.execute(
                     "UPDATE orders SET ib_order_id = ?, perm_id = ?, detail = ? WHERE order_id = ?",
                     [
@@ -877,4 +1009,6 @@ def execute_approved(
                 )
                 tag = "UNKNOWN (order may be live — run `moi orders --sync`)" if placed else "ERROR"
                 results.append(f"{tag} {plan.ticker}: {exc}")
+        if errors is not None:
+            errors -= heard
     return results

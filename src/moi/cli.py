@@ -1161,7 +1161,10 @@ def orders_cmd(
         help="Settle an order TWS has no record of (check TWS first).",
     ),
     outcome: str = typer.Option(
-        "cancelled", "--as", help="With --resolve: what happened to it, cancelled or filled."
+        "cancelled",
+        "--as",
+        help="With --resolve: cancelled, filled, or unsent (it never reached the broker; "
+        "send its approved suggestion again).",
     ),
 ) -> None:
     """List recent orders; --sync updates their status from the broker."""
