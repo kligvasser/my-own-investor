@@ -94,7 +94,15 @@ moi dashboard          # browse it — start at Mission control (this machine on
 From here on you rarely need the terminal: the dashboard's **Mission control** page
 shows every connection and data source green/red and runs any pipeline command
 (collect, report, full `moi run`, fill sync, …) as a background job with a live log
-(written to `data/joblogs/`).
+(written to `data/joblogs/`). **Send armed orders** runs the hourly trading job on
+demand: the same batch, the same caps, US market hours only. Outside them it says so
+and sends nothing.
+
+Two of the jobs build a trade plan, and they are not the same. **Report (AI)** is
+`moi weekly`: the desk agent decides and the rules cut. **Full pipeline** is `moi run`:
+it collects everything and builds the rules' plan, without the desk. Either one replaces
+the plan in the queue: suggestions approved before it are marked outdated and are never
+sent, and the batch is disarmed. Approve and arm again after every run.
 
 Notes:
 - **DuckDB is single-writer** — don't run two `moi` pipeline processes at once.
@@ -177,8 +185,10 @@ Your week:
    SOS on Monday afternoon says the week went without a report.
 2. When the report is ready a notification arrives and the approval page opens.
    Approve (one by one, or **Approve all**), then **Arm** with your unlock key.
-3. Nothing else. Orders go out after the next US open, are retried daily until the
-   armed batch lapses, and a summary arrives after each close with activity.
+3. Nothing else. Orders go out after the next US open, priced from the price at that
+   moment. One still unfilled an hour later is cancelled and sent again at the price
+   then (you get a message when that happens). The batch is retried daily until it
+   lapses, and a summary arrives after each close with activity.
 
 To sit down a day or two early, build the report (`moi weekly`, or the desk skill) and
 run `moi weekly --early`. The report already built then stands in for the coming
@@ -209,7 +219,7 @@ right away, asks you to confirm, and takes the unlock key. From then on:
 
 - **Stop exits.** Every hour in US market hours the trading job re-reads the stop rule.
   A managed position past its stop is queued as a sale, already approved, and sent as a
-  one-day limit order 5% under the last close (so it fills in a falling market). You get
+  one-day limit order 5% under the price at that moment (so it fills in a falling market). You get
   an SOS when it is queued. Rejecting it on the approval page holds it for a week.
 - **Broker backstop.** For each stock and theme ETF the stop rule covers, a GTC trailing
   stop order rests at the broker, `exit.broker_stop` below the high (25%; the rule

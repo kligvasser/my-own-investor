@@ -49,6 +49,12 @@ def _isolated_state_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(telegram, "_transport", no_network)
     monkeypatch.setattr(notify, "BANNERS", False)
 
+    # Orders are priced from a live quote when there is one: tests have none unless they
+    # set ``quotes.latest_prices`` themselves.
+    from moi.ingest import quotes
+
+    monkeypatch.setattr(quotes, "latest_prices", lambda tickers, **_: {})
+
 
 @pytest.fixture(autouse=True)
 def _isolated_desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

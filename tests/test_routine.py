@@ -19,8 +19,16 @@ from moi.config import get_settings
 from moi.db import get_control
 from moi.execute import arming
 from moi.execute.arming import arm, armed_batch, disarm
-from moi.execute.executor import SafetyError, execute_approved, sync_fills
+from moi.execute.executor import (
+    TRADE_CLIENT_OFFSET,
+    SafetyError,
+    execute_approved,
+    journaled_today,
+    sync_fills,
+    unlock_trading,
+)
 from moi.execute.queue import approve_all, approved_unexecuted, decide
+from moi.ingest import quotes
 from moi.report import digest, notify
 from moi.schedule import launchd, sitting, trade
 from moi.schedule.trade import NEW_YORK, last_close, market_phase, run_armed
@@ -41,6 +49,17 @@ class _FakeIB:
         self.statuses: dict[int, str] = {}  # permId -> broker status
         self.completed: list[Any] = []
         self.executions: list[Any] = []
+        self.client_ids: list[int | None] = []  # the client id of each connection
+        self.marks: dict[str, float] = {}  # the portfolio feed: symbol -> price now
+        self.held: dict[str, float] = {}
+        self.cancelled: list[int] = []
+        self.cancel_confirms = True
+        # True: the broker refuses the cancellation and the order stays live, while the
+        # client library shows it as cancelled (it does so on any error for an order).
+        self.cancel_refused = False
+        self.strict: list[bool] = []  # whether each connection demanded a full start-up
+        self.part_fills: dict[int, tuple[float, float]] = {}  # permId -> (shares, price)
+        self.live_trades: dict[int, Any] = {}
 
     def managedAccounts(self) -> list[str]:
         return ["U9999999"]
@@ -52,7 +71,43 @@ class _FakeIB:
         ]
 
     def positions(self, account: str = "") -> list[Any]:
-        return []
+        return [
+            SimpleNamespace(contract=SimpleNamespace(symbol=t, secType="STK"), position=n)
+            for t, n in self.held.items()
+        ]
+
+    def portfolio(self) -> list[Any]:
+        return [
+            SimpleNamespace(
+                account="U9999999",
+                contract=SimpleNamespace(symbol=t, secType="STK"),
+                position=self.held.get(t, 0.0),
+                marketPrice=price,
+            )
+            for t, price in self.marks.items()
+        ]
+
+    def reqOpenOrders(self) -> list[Any]:
+        return self.openTrades()
+
+    def openTrades(self) -> list[Any]:
+        """This client's live orders: the same objects each time, so a cancellation shows."""
+        for perm, status in self.statuses.items():
+            if status == "Submitted" and perm not in self.live_trades:
+                filled, price = self.part_fills.get(perm, (0.0, 0.0))
+                self.live_trades[perm] = SimpleNamespace(
+                    order=SimpleNamespace(orderId=perm, permId=perm),
+                    orderStatus=SimpleNamespace(status=status, filled=filled, avgFillPrice=price),
+                )
+        return [t for perm, t in self.live_trades.items() if self.statuses[perm] == "Submitted"]
+
+    def cancelOrder(self, order: Any) -> None:
+        self.cancelled.append(order.permId)
+        if self.cancel_refused:
+            self.live_trades[order.permId].orderStatus.status = "Cancelled"
+        elif self.cancel_confirms:
+            self.statuses[order.permId] = "Cancelled"
+            self.live_trades[order.permId].orderStatus.status = "Cancelled"
 
     def sleep(self, _s: float) -> None:
         return None
@@ -91,7 +146,11 @@ def live(monkeypatch: pytest.MonkeyPatch) -> _FakeIB:
     ib = _FakeIB()
 
     @contextmanager
-    def connection(settings: Any = None) -> Any:
+    def connection(
+        settings: Any = None, *, client_id: int | None = None, strict: bool = False
+    ) -> Any:
+        ib.client_ids.append(client_id)
+        ib.strict.append(strict)
         yield ib
 
     s = get_settings()
@@ -375,6 +434,246 @@ def test_an_execution_for_another_symbol_is_not_this_order(db: Any, live: _FakeI
     assert db.execute("SELECT status FROM orders").fetchone() == ("unknown",)
 
 
+def test_a_one_day_order_the_broker_forgot_overnight_goes_back_on_the_list(
+    db: Any, live: _FakeIB
+) -> None:
+    sid = _suggest(db, "AAA")
+    batch = arm(db, KEY)
+    execute_approved(db, armed=True)
+    live.statuses = {}  # the broker restarted after the close: it lists nothing of yesterday
+
+    lines = sync_fills(db, retry=batch.ids, session_end=datetime.now() + timedelta(hours=1))
+    assert lines == [
+        "AAA: EXPIRED — a one-day order from a session that has ended; the broker no "
+        "longer lists it. What is left is re-priced at the next open"
+    ]
+    assert _status(db, sid) == ("expired", "APPROVED")
+
+
+def test_an_unlisted_order_that_is_not_a_one_day_order_is_left_to_be_looked_at(
+    db: Any, live: _FakeIB
+) -> None:
+    sid = _suggest(db, "AAA")
+    unlock_trading(KEY)
+    execute_approved(db)  # the attended path: good till cancelled
+    live.statuses = {}
+
+    [line] = sync_fills(db, retry=[sid], session_end=datetime.now() + timedelta(hours=1))
+    assert "no broker state found" in line
+    assert _status(db, sid) == ("submitted", "EXECUTED")
+
+
+# --------------------------------------------------------------------------- #
+# The price now: at the send, and for as long as the order is live
+# --------------------------------------------------------------------------- #
+def _sell(db: Any, live: _FakeIB, ticker: str, shares: float, mark: float) -> str:
+    """An approved full exit of a held position the broker marks at ``mark``."""
+    sid = _suggest(db, ticker)
+    db.execute(
+        "UPDATE suggestions SET action = 'SELL', current_weight = 0.04, target_weight = 0 "
+        "WHERE id = ?",
+        [sid],
+    )
+    live.held[ticker] = shares
+    live.marks[ticker] = mark
+    return sid
+
+
+def test_a_first_purchase_is_priced_from_a_fresh_quote(
+    db: Any, live: _FakeIB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _suggest(db, "AAA")  # stored close 100
+    monkeypatch.setattr(quotes, "latest_prices", lambda tickers, **_: {"AAA": 96.0})
+    arm(db, KEY)
+    assert execute_approved(db, armed=True) == ["SUBMITTED BUY 52 AAA @ 96.96"]
+
+
+def test_a_sale_is_priced_from_the_brokers_mark_not_the_stored_close(
+    db: Any, live: _FakeIB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sell(db, live, "AAA", shares=40, mark=95.0)  # stored close 100: a 5% gap down
+    monkeypatch.setattr(quotes, "latest_prices", lambda tickers, **_: {"AAA": 97.0})
+    arm(db, KEY)
+    assert execute_approved(db, armed=True) == ["SUBMITTED SELL 40 AAA @ 94.05"]
+
+
+def test_the_armed_run_uses_one_client_id_and_records_one_day_orders(
+    db: Any, live: _FakeIB
+) -> None:
+    _suggest(db, "AAA")
+    arm(db, KEY)
+    execute_approved(db, armed=True)
+    assert live.client_ids[-1] == get_settings().ibkr.client_id + TRADE_CLIENT_OFFSET
+    assert db.execute("SELECT tif FROM orders").fetchall() == [("DAY",)]
+
+
+def test_an_unfilled_sale_the_market_left_behind_is_sent_again_at_the_price_now(
+    db: Any, live: _FakeIB, sent: list[str]
+) -> None:
+    sid = _sell(db, live, "AAA", shares=40, mark=100.0)
+    arm(db, KEY)
+    assert run_armed(db, MONDAY_OPEN) == ["SUBMITTED SELL 40 AAA @ 99.0"]
+
+    live.marks["AAA"] = 95.0  # an hour later the price is under the limit
+    assert run_armed(db, MONDAY_OPEN + timedelta(hours=1)) == ["SUBMITTED SELL 40 AAA @ 94.05"]
+    assert live.cancelled == [1000]
+    rows = db.execute("SELECT status, limit_price FROM orders ORDER BY created_at").fetchall()
+    assert rows == [("expired", 99.0), ("submitted", 94.05)]
+    assert _status(db, sid)[1] == "EXECUTED"
+    assert any("RE-PRICED" in message and "99" in message for message in sent)
+    assert journaled_today(db) == pytest.approx(40 * 95.0)  # the cancelled order used no cap
+
+
+def test_a_live_order_that_can_still_fill_is_left_alone(
+    db: Any, live: _FakeIB, sent: list[str]
+) -> None:
+    _sell(db, live, "AAA", shares=40, mark=100.0)
+    arm(db, KEY)
+    run_armed(db, MONDAY_OPEN)
+
+    live.marks["AAA"] = 104.0  # above the sell limit: it fills where it is
+    assert run_armed(db, MONDAY_OPEN + timedelta(hours=1)) == []
+    assert live.cancelled == [] and len(live.placed) == 1
+
+
+def test_an_order_whose_cancellation_is_not_confirmed_stays_as_it_is(
+    db: Any, live: _FakeIB, sent: list[str]
+) -> None:
+    sid = _sell(db, live, "AAA", shares=40, mark=100.0)
+    arm(db, KEY)
+    run_armed(db, MONDAY_OPEN)
+
+    live.marks["AAA"] = 95.0
+    live.cancel_confirms = False
+    assert run_armed(db, MONDAY_OPEN + timedelta(hours=1)) == []
+    assert _status(db, sid) == ("submitted", "EXECUTED") and len(live.placed) == 1
+    assert any("not confirmed" in message for message in sent)
+
+
+def test_a_refused_cancellation_is_not_taken_for_a_cancelled_order(
+    db: Any, live: _FakeIB, sent: list[str]
+) -> None:
+    """The client library shows "Cancelled" on any error for an order, a refused
+    cancellation included. Only the broker's own list says the order is gone."""
+    sid = _sell(db, live, "AAA", shares=40, mark=100.0)
+    arm(db, KEY)
+    run_armed(db, MONDAY_OPEN)
+
+    live.marks["AAA"] = 95.0
+    live.cancel_refused = True
+    assert run_armed(db, MONDAY_OPEN + timedelta(hours=1)) == []
+    assert live.live_trades[1000].orderStatus.status == "Cancelled"  # what the library shows
+    assert _status(db, sid) == ("submitted", "EXECUTED") and len(live.placed) == 1
+    assert any("not confirmed" in message for message in sent)
+
+
+def test_a_cancellation_confirmed_only_later_still_puts_the_order_back_on_the_list(
+    db: Any, live: _FakeIB, sent: list[str]
+) -> None:
+    sid = _sell(db, live, "AAA", shares=40, mark=100.0)
+    arm(db, KEY)
+    run_armed(db, MONDAY_OPEN)
+
+    live.marks["AAA"] = 95.0
+    live.cancel_confirms = False
+    assert run_armed(db, MONDAY_OPEN + timedelta(hours=1)) == []
+    assert _status(db, sid) == ("submitted", "EXECUTED")
+
+    live.statuses[1000] = "Cancelled"  # the broker's confirmation arrived after that run
+    assert run_armed(db, MONDAY_OPEN + timedelta(hours=2)) == ["SUBMITTED SELL 40 AAA @ 94.05"]
+    rows = db.execute("SELECT status, detail FROM orders ORDER BY created_at").fetchall()
+    assert rows[0] == ("expired", "re-priced: cancelled for a new price")
+    assert live.cancelled == [1000]  # asked once
+
+
+def test_an_order_already_being_cancelled_is_not_asked_twice(
+    db: Any, live: _FakeIB, sent: list[str]
+) -> None:
+    sid = _sell(db, live, "AAA", shares=40, mark=100.0)
+    arm(db, KEY)
+    run_armed(db, MONDAY_OPEN)
+
+    live.marks["AAA"] = 95.0
+    live.cancel_confirms = False
+    run_armed(db, MONDAY_OPEN + timedelta(hours=1))
+    live.live_trades[1000].orderStatus.status = "PendingCancel"
+    assert run_armed(db, MONDAY_OPEN + timedelta(hours=2)) == []
+    assert live.cancelled == [1000]
+    assert _status(db, sid) == ("submitted", "EXECUTED") and len(live.placed) == 1
+
+
+def test_nothing_is_cancelled_while_order_placement_is_off(
+    db: Any, live: _FakeIB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sell(db, live, "AAA", shares=40, mark=100.0)
+    arm(db, KEY)
+    run_armed(db, MONDAY_OPEN)
+
+    live.marks["AAA"] = 95.0
+    monkeypatch.setattr(get_settings().ibkr, "readonly", True)
+    run_armed(db, MONDAY_OPEN + timedelta(hours=1))
+    assert live.cancelled == [] and len(live.placed) == 1
+
+
+def test_the_trading_session_demands_a_full_start_up_and_retries_once(
+    db: Any, live: _FakeIB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from moi.execute import executor
+
+    _suggest(db, "AAA")
+    arm(db, KEY)
+    working = ibkr_mod.ib_connection
+    failures = [ConnectionError("client id is already in use")]
+
+    def flaky(*args: Any, **kwargs: Any) -> Any:
+        if failures:
+            raise failures.pop()
+        return working(*args, **kwargs)
+
+    monkeypatch.setattr(ibkr_mod, "ib_connection", flaky)
+    monkeypatch.setattr(executor, "RECONNECT_WAIT", 0.0)
+    assert execute_approved(db, armed=True) == ["SUBMITTED BUY 50 AAA @ 101.0"]
+    assert live.strict == [True]
+
+
+def test_a_forgotten_one_day_order_that_filled_is_recorded_from_its_executions(
+    db: Any, live: _FakeIB
+) -> None:
+    sid = _suggest(db, "AAA")
+    batch = arm(db, KEY)
+    execute_approved(db, armed=True)
+    order_id, perm = db.execute("SELECT ib_order_id, perm_id FROM orders").fetchone()
+    live.statuses = {}  # not listed any more
+    live.executions = [
+        SimpleNamespace(
+            contract=SimpleNamespace(symbol="AAA"),
+            execution=SimpleNamespace(orderId=order_id, permId=perm, shares=50.0, price=100.5),
+        )
+    ]
+
+    lines = sync_fills(db, retry=batch.ids, session_end=datetime.now() + timedelta(hours=1))
+    assert lines == ["AAA: FILLED @ 100.5"]
+    assert _status(db, sid) == ("filled", "EXECUTED")
+
+
+def test_a_part_filled_order_is_sent_again_for_the_shares_still_held(
+    db: Any, live: _FakeIB, sent: list[str]
+) -> None:
+    _sell(db, live, "AAA", shares=40, mark=100.0)
+    arm(db, KEY)
+    run_armed(db, MONDAY_OPEN)
+
+    live.part_fills[1000] = (10.0, 99.2)  # ten shares sold before the price fell away
+    live.held["AAA"] = 30
+    live.marks["AAA"] = 95.0
+    assert run_armed(db, MONDAY_OPEN + timedelta(hours=1)) == ["SUBMITTED SELL 30 AAA @ 94.05"]
+    first = db.execute(
+        "SELECT status, filled_qty, fill_price FROM orders ORDER BY created_at LIMIT 1"
+    ).fetchone()
+    assert first == ("expired", 10.0, 99.2)
+    assert journaled_today(db) == pytest.approx(10 * 100.0 + 30 * 95.0)
+
+
 def test_a_broker_rejection_is_not_retried(db: Any, live: _FakeIB) -> None:
     sid = _suggest(db, "AAA")
     batch = arm(db, KEY)
@@ -491,6 +790,26 @@ def test_an_order_held_by_a_price_disagreement_gets_its_prices_refetched(
     run_armed(db, MONDAY_OPEN)
     assert refetched == [["AAA"]]
     assert sent == []  # a held order is not news; the day's summary lists it
+
+
+def test_a_broker_that_does_not_answer_the_sync_does_not_stop_the_send(
+    db: Any, live: _FakeIB, sent: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _suggest(db, "AAA")
+    arm(db, KEY)
+    assert len(run_armed(db, MONDAY_OPEN)) == 1  # AAA is at the broker, still working
+    _suggest(db, "BBB")
+    arm(db, KEY)
+
+    def no_answer(*args: Any, **kwargs: Any) -> list[str]:
+        raise TimeoutError
+
+    monkeypatch.setattr(trade, "sync_fills", no_answer)
+    lines = run_armed(db, MONDAY_OPEN + timedelta(hours=1))
+    assert [line for line in lines if line.startswith("SUBMITTED")] == [
+        "SUBMITTED BUY 50 BBB @ 101.0"
+    ]
+    assert _status(db, first)[0] == "submitted"  # untouched: checked again next hour
 
 
 def test_a_blocked_run_is_reported_once_a_day(

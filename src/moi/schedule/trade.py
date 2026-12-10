@@ -2,11 +2,13 @@
 
 Each run looks at the New York clock and does one of three things:
 
-- **open** (09:35 to 15:50 ET, Monday to Friday): reconcile earlier orders, then send
-  whatever is left of the armed batch. A buy that is waiting for cash from a sell goes
-  out an hour later, once the sell has filled. Under the owner's standing approval
-  (``execute/standing.py``) it also queues and sends the sale of any position past its
-  stop, and keeps the backstop stop orders at the broker in step with the positions.
+- **open** (09:35 to 15:50 ET, Monday to Friday): reconcile earlier orders, check every
+  order still live against the price now and cancel the ones that cannot fill where
+  they are, then send whatever is left of the armed batch at the price now. A buy that
+  is waiting for cash from a sell goes out an hour later, once the sell has filled.
+  Under the owner's standing approval (``execute/standing.py``) it also queues and sends
+  the sale of any position past its stop, and keeps the backstop stop orders at the
+  broker in step with the positions.
 - **after** (16:00 to 20:00 ET): reconcile, put orders that lapsed unfilled back on the
   list for tomorrow, and send one summary of the day.
 - **closed**: nothing, without touching the database or the broker.
@@ -34,6 +36,7 @@ from moi.execute.executor import (
     PRICE_DISPUTE,
     SafetyError,
     execute_approved,
+    reprice_working,
     sync_fills,
 )
 from moi.execute.standing import open_stop_ids, queue_stop_exits, recent_stop_ids, standing
@@ -99,11 +102,33 @@ def _reconcile(con: duckdb.DuckDBPyConnection, batch: Armed | None, now: datetim
     retry = set(batch.ids if batch else ()) | recent_stop_ids(con)
     try:
         lines = sync_fills(con, retry=retry, session_end=last_close(now))
-    except ConnectionError:
-        log.warning("trade_sync_skipped", reason="broker unreachable")
+    except (ConnectionError, TimeoutError):
+        # A broker that is down or does not answer: the orders are checked again next hour,
+        # and the rest of this run (the send has its own handling) still happens.
+        log.warning("trade_sync_skipped", reason="broker unreachable or not answering")
         return
     for line in lines:
         log.info("trade_sync", line=line)
+
+
+def _reprice(con: duckdb.DuckDBPyConnection, batch: Armed | None) -> None:
+    """Before the send: an order from an earlier run that the market has moved away from
+    is cancelled, so the send that follows places it again at the price now. A failure
+    here never stops the run: the order simply stays where it is for another hour."""
+    # A stop exit is re-priced only while the standing approval is in force: without it
+    # the send would not place it again.
+    stops = recent_stop_ids(con) if standing() is not None else set()
+    retry = set(batch.ids if batch else ()) | stops
+    try:
+        lines = reprice_working(con, retry, wide=stops)
+    except Exception as exc:  # whatever went wrong, the send that follows still runs
+        log.warning("reprice_skipped", kind=type(exc).__name__, reason=str(exc)[:200])
+        return
+    for line in lines:
+        log.info("trade_reprice", line=line)
+    moved = [line for line in lines if "RE-PRICED" in line or "not confirmed" in line]
+    if moved:
+        send("moi re-priced orders:\n" + "\n".join(f"• {line}" for line in moved))
 
 
 def _nudge_unarmed(con: duckdb.DuckDBPyConnection) -> None:
@@ -228,6 +253,7 @@ def run_armed(con: duckdb.DuckDBPyConnection, now: datetime | None = None) -> li
     if batch is None:
         _nudge_unarmed(con)
     if batch is not None or stops:
+        _reprice(con, batch)
         lines = _send_armed(con)
     _keep_backstops(con)
     return lines
@@ -241,7 +267,7 @@ def _keep_backstops(con: duckdb.DuckDBPyConnection) -> None:
     """
     try:
         lines = backstop.maintain(con)
-    except (SafetyError, ConnectionError) as exc:
+    except (SafetyError, ConnectionError, TimeoutError) as exc:
         log.warning("backstops_not_checked", reason=str(exc)[:200])
         send_once(
             con,

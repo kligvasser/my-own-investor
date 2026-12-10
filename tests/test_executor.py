@@ -305,7 +305,7 @@ def fake_ib(monkeypatch):
     holder: dict = {"ib": _FakeIB()}
 
     @contextmanager
-    def fake_connection(settings=None):
+    def fake_connection(settings=None, *, client_id=None, strict=False):
         yield holder["ib"]
 
     monkeypatch.setattr(ibkr_mod, "ib_connection", fake_connection)

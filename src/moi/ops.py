@@ -88,6 +88,13 @@ JOBS: dict[str, JobSpec] = {
             "Numbers-only report in ~30s — no agent narration.",
         ),
         JobSpec(
+            "send-armed",
+            "Send armed orders",
+            ("execute", "--armed"),
+            "Send the armed batch now, without waiting for the hourly run "
+            "(US market hours only; needs TWS).",
+        ),
+        JobSpec(
             "watch",
             "Urgent triggers",
             ("watch",),

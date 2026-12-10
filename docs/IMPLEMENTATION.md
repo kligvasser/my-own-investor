@@ -495,6 +495,40 @@ account-level risk control. The ranking still proposes; these layers decide.
   back for the next run. An order released late in TWS and filled is found through its
   executions: a completed order comes back without its order id, its shares or its
   price, and the executions carry all three (`_executions`). Tests 395 → 400.
+- [x] **The armed batch can be sent on demand** (2026-12-09): Mission control has a
+  "Send armed orders" job that runs `moi execute --armed`, the command the hourly job
+  runs. Nothing about what may be sent changes: only a batch the owner armed, inside
+  the caps, in market hours. Run outside the session, the command now says the market
+  is closed where it used to end without a word (`ops.JOBS`, `cli.py`).
+- [x] **Orders follow the price now** (2026-12-10): limits were set from the last stored
+  close, so after a gap they rested away from the market: no sale filled on one day and
+  a third of them on the next. Now an order is sized and priced from the price at the
+  moment it is sent (the broker's mark for a share held, a fresh quote for a first
+  purchase, the stored close as the fallback), and every hourly run checks the orders
+  still live: one whose limit can no longer fill is cancelled and, once the broker
+  confirms, sent again at the price now (`reprice_working`, `ingest/quotes.py`). The
+  armed run connects under one fixed client id so that it can cancel its own orders. An
+  order that ended unfilled no longer uses the daily cap. A one-day order from an ended
+  session that the broker no longer lists is closed as expired and goes back on the
+  list; before, it stayed "submitted" and blocked its ticker (`orders.tif`, migration
+  019). A broker that accepts the connection but does not answer (a timeout) used to end
+  the hourly run during the fill sync, before anything was sent; the sync and the stop
+  check now skip and the send still runs. Tests 400 → 410.
+- [x] **Review of the re-pricing step** (2026-12-10): an independent read of the change
+  found that the client library marks an order cancelled on any broker error for it, so
+  a refused cancellation looked like a confirmed one and a second live order could have
+  followed. A cancellation now counts only when the broker's own open-order list no
+  longer holds the order (`cancel_confirmed`, also used for the backstop before a sale).
+  Also fixed: a cancellation confirmed after the run was read as a cancel by hand and
+  the trade was dropped (the row is now stamped before the request); an order already
+  being cancelled was asked twice; an ended one-day order was closed as unfilled without
+  consulting its executions; the trading session accepted a start-up that had timed out
+  on positions (`strict`); the step cancelled where the send was not allowed. The
+  trading connection retries once, and the two updates that put an order back on the
+  list are one transaction. `.gitignore` also covers database files outside `data/`,
+  key files and Streamlit secrets. Checked read-only against live TWS: the fixed
+  client id connects and reconnects at once, with a complete start-up. Not yet seen
+  live: an actual cancel and re-send. Tests 410 → 417.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has

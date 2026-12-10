@@ -37,14 +37,20 @@ class AccountInfo:
 
 @contextmanager
 def ib_connection(
-    settings: IBKRSettings | None = None, *, client_id: int | None = None
+    settings: IBKRSettings | None = None,
+    *,
+    client_id: int | None = None,
+    strict: bool = False,
 ) -> Iterator[IB]:
     """Yield a connected ib_async ``IB`` instance, disconnecting on exit.
 
     Raises a clear error if IB Gateway/TWS is not reachable so the CLI can print a hint.
     ``client_id`` fixes the API client id. The broker lets only the client that placed
     an order cancel it, so orders that a later run must cancel (the backstop stops) are
-    always handled under one fixed id.
+    always handled under one fixed id. ``strict`` refuses a session whose start-up
+    requests (positions, open orders, account values) did not all come back: without it
+    such a session connects with an incomplete picture, which is fine for a status page
+    and not for sizing an order.
     """
     from ib_async import IB  # imported lazily so unit tests don't require the package
 
@@ -57,8 +63,20 @@ def ib_connection(
         client_id = cfg.client_id + os.getpid() % 900
     log.info("ibkr_connecting", host=cfg.host, port=cfg.port, client_id=client_id)
     try:
-        ib.connect(cfg.host, cfg.port, clientId=client_id, readonly=cfg.readonly, timeout=10)
+        ib.connect(
+            cfg.host,
+            cfg.port,
+            clientId=client_id,
+            readonly=cfg.readonly,
+            timeout=10,
+            raiseSyncErrors=strict,
+        )
     except (ConnectionRefusedError, TimeoutError, OSError) as exc:
+        if strict and "request timed out" in str(exc):
+            raise ConnectionError(
+                "TWS accepted the connection but did not answer its start-up requests "
+                "(positions, orders, account values), so nothing is sized from it."
+            ) from exc
         raise ConnectionError(
             f"Could not reach IB Gateway/TWS at {cfg.host}:{cfg.port}. "
             "Is it running with the API enabled? See docs/SETUP.md."

@@ -91,17 +91,56 @@ the owner arms again; a new weekly report clears the list.
 
 **The trading job** (`schedule/trade.py`) asks the New York clock what to do:
 
-- *Open* (09:35 to 15:50 ET): reconcile earlier orders, then send what is left of the
-  armed batch. A buy waiting for cash from a sell goes out an hour later.
+- *Open* (09:35 to 15:50 ET): reconcile earlier orders, check every order still live
+  against the price now, then send what is left of the armed batch. A buy waiting for
+  cash from a sell goes out an hour later.
 - *After the close*: orders last one day. One that lapsed unfilled (or part-filled)
-  goes back on the list and the rest is re-priced from the new close at the next open.
-  One summary is sent.
+  goes back on the list and the rest is priced afresh at the next open. One summary is
+  sent.
 - *Closed*: nothing, except caretaking: it retries undelivered messages, rotates the
   job logs, and notices a daily collection that stopped running.
 
 A sell larger than the per-order cap goes out in cap-sized parts, one per hourly run,
 until the position reaches its target; a buy that large is refused. Cash for buys sent
 but not filled yet counts as spent.
+
+**The price of an order is the price at the moment it is sent**: the broker's own
+mark for a share already held, a fresh one-minute quote for a ticker bought for the
+first time (`ingest/quotes.py`, used only when newer than 20 minutes), and the last
+stored close when neither is known. The limit sits 1% beyond it. The stored close stays
+as a sanity check: an order is refused while the two are more than 25% apart.
+
+**A live order is checked every hour** (`reprice_working`). A sell whose limit is above
+the price now, or a buy whose limit is below it, cannot fill where it is. The job
+cancels it and, once the broker confirms, sends it again at the price now, sized from
+the live position, so shares that filled in the meantime are not sold or bought twice.
+An order whose limit can still fill is left alone, and one whose cancellation is not
+confirmed stays as it is and keeps its ticker blocked. The broker lets only the client
+that placed an order cancel it, so the armed run always connects under one client id
+(`TRADE_CLIENT_OFFSET`). An order that ended unfilled does not count against the daily
+cap; only its filled share does.
+
+**A cancellation counts only on the broker's word** (`cancel_confirmed`). The client
+library shows an order as cancelled on any error the broker returns for it, and that
+includes a refused cancellation of an order that is still live. So after a cancel
+request the open orders are asked for again, and an order still on that list is not
+cancelled: nothing new is sent for it. The same check guards the backstop stop that
+is cancelled before a sale. The order row is stamped before the request, so a
+confirmation that arrives after the run is recognised by the next fill sync as moi's
+own cancellation (the order goes back on the list) and not as one made by hand (which
+is never sent again). Nothing is cancelled where the send that follows is not allowed:
+under the kill switch, with order placement off, or for a stop exit without the
+standing approval.
+
+**The trading session must start complete.** A session whose start-up requests
+(positions, open orders, account values) did not all come back is refused
+(`ib_connection(strict=True)`): orders are sized from the positions, and an empty list
+read as "nothing held" would buy a position a second time. The orders wait for the
+next hourly run.
+
+The broker forgets a day's orders when it restarts. A one-day order from a session that
+has ended and that the broker no longer lists cannot be live: it is closed as expired
+and its suggestion goes back on the list (`orders.tif` records each order's lifetime).
 
 An order cancelled by hand in TWS during its session stays cancelled: the broker's log
 says when the cancel happened, and only a cancel at the close counts as lapsed. To stop
@@ -119,7 +158,7 @@ unlock key like an armed batch, without an expiry).
   trailing stop gets a `SELL` to zero with `origin = 'stop'`, already approved. The
   executor's unattended path accepts the armed batch and these, nothing else, and
   refuses a stop-origin suggestion that is not a full sale. Its limit sits 5% under the
-  last close instead of 1%.
+  price now instead of 1%.
 - Stop exits are outside the weekly cycle: they do not date the latest run and a new
   report does not void them. The rule is re-read on every run instead, and an exit whose
   stop no longer holds is withdrawn while no order of its is working.
@@ -351,9 +390,10 @@ job at a time and data pages show a "database busy" notice while it holds the lo
   bias. The crowding sensor has the same bias when replayed on past dates.
 - The risk rules bind when a suggestion is created. Between the weekly run and the
   moment an order is sent, only the executor's own rails apply.
-- Unattended orders are limit orders at the last stored close plus or minus 1%. After a
-  larger gap an order does not fill that day; it is re-priced the next day, so a forced
-  exit can take more than one session.
+- Unattended orders are limit orders 1% beyond the price at the moment of sending, and
+  are re-priced once an hour. A price that moves more than 1% between the reading and
+  the order's arrival leaves it unfilled until the next hourly run. The quote for a
+  ticker not yet held comes from Yahoo and can lag by a minute or more.
 - The trading job does not know US market holidays. A one-day order sent on a holiday
   waits for the next session.
 - The routine needs TWS to stay logged in through the week (its auto-restart setting)

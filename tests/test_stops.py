@@ -43,6 +43,9 @@ class _Broker:
         self.orders: list[Any] = []
         self.clients: list[int | None] = []
         self.cancels = True  # False: the broker never confirms a cancellation
+        # True: the broker refuses the cancellation and the order stays live, while the
+        # client library shows it as cancelled (it does so on any error for an order).
+        self.refuses = False
         self.marks: dict[str, float] = {}  # the broker's own price per share
         self.status_for_stops = "PreSubmitted"
         self._next = 1000
@@ -101,8 +104,20 @@ class _Broker:
 
     def cancelOrder(self, order: Any) -> None:
         for placed in self.orders:
-            if placed.order is order and self.cancels:
+            if placed.order is order and self.refuses:
                 placed.orderStatus.status = "Cancelled"
+                placed.live = True
+            elif placed.order is order and self.cancels:
+                placed.orderStatus.status = "Cancelled"
+
+    def reqOpenOrders(self) -> list[Any]:
+        """What the broker itself still lists as live."""
+        return [
+            o
+            for o in self.orders
+            if getattr(o, "live", False)
+            or o.orderStatus.status not in ("Cancelled", "Filled", "Inactive")
+        ]
 
     # helpers for the tests
     def stops(self, live_only: bool = True) -> list[Any]:
@@ -125,7 +140,9 @@ def broker(monkeypatch: pytest.MonkeyPatch) -> _Broker:
     ib = _Broker()
 
     @contextmanager
-    def connection(settings: Any = None, *, client_id: int | None = None) -> Any:
+    def connection(
+        settings: Any = None, *, client_id: int | None = None, strict: bool = False
+    ) -> Any:
         ib.clients.append(client_id)
         yield ib
 
@@ -467,7 +484,7 @@ def test_a_sale_waits_while_the_stored_price_is_far_from_the_brokers(
     assert line.startswith("REFUSED BBB") and "far from the broker's $30.00" in line
     assert broker.orders == []
     broker.marks = {"BBB": 89.0}  # an ordinary gap between a close and a live price
-    assert execute_approved(db) == ["SUBMITTED SELL 60 BBB @ 89.1"]
+    assert execute_approved(db) == ["SUBMITTED SELL 60 BBB @ 88.11"]  # priced from the 89
 
 
 def test_withdrawing_the_approval_cancels_the_stops_and_the_kill_switch_touches_nothing(
@@ -541,6 +558,27 @@ def test_a_sale_is_held_when_the_backstop_cannot_be_confirmed_cancelled(
     unlock_trading(KEY)
     [line] = execute_approved(db)
     assert line.startswith("REFUSED BBB: the backstop for BBB did not confirm its cancellation")
+
+
+def test_a_refused_cancellation_of_the_backstop_also_holds_the_sale(
+    db: Any, broker: _Broker
+) -> None:
+    """The stop is still live although the client library shows it as cancelled: selling
+    now could sell the position twice."""
+    _hold(db, broker, "BBB", 20, STEADY)
+    standing.grant(KEY)
+    backstop.maintain(db)
+    broker.refuses = True
+    db.execute(
+        """INSERT INTO suggestions (id, created_at, week_end, ticker, action, current_weight,
+           target_weight, status, decided_at)
+           VALUES ('weekly-1', ?, '2026-12-04', 'BBB', 'SELL', 0.02, 0.0, 'APPROVED', ?)""",
+        [NOW, NOW],
+    )
+    unlock_trading(KEY)
+    [line] = execute_approved(db)
+    assert line.startswith("REFUSED BBB: the backstop for BBB did not confirm its cancellation")
+    assert [o.order.action for o in broker.orders if o.order.orderType != "TRAIL"] == []
     assert [o for o in broker.orders if o.order.orderType == "LMT"] == []
     assert len(backstop.resting(db)) == 1
 

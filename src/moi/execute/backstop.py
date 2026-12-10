@@ -43,6 +43,7 @@ from moi.execute.executor import (
     _pick_account,
     _working_tickers,
     broker_marks,
+    cancel_confirmed,
     kill_switch_on,
     prices_disagree,
 )
@@ -314,6 +315,10 @@ def _cancel(
         if status == "Filled":
             return False, _record_sale(con, row, trade)
         if status in ENDED:
+            # After a cancel request the status alone is not the broker's word (the
+            # client library sets it on any error for the order): ask for the list again.
+            if attempt > 0 and not cancel_confirmed(ib, trade):
+                break
             _mark(con, row, "cancelled", "cancelled by moi")
             return True, f"cancelled the backstop for {row.ticker}"
         if attempt == 0:

@@ -731,19 +731,36 @@ def execute(
     from moi.execute.executor import PlannedOrder, SafetyError, execute_approved
 
     if armed:
+        from datetime import datetime
+
         import duckdb
 
         from moi.report.notify import flush_outbox
         from moi.schedule import health
         from moi.schedule.launchd import rotate_logs
-        from moi.schedule.trade import COLLECT_OVERDUE, market_phase, run_armed
+        from moi.schedule.trade import (
+            COLLECT_OVERDUE,
+            FIRST_ORDER,
+            LAST_ORDER,
+            market_phase,
+            run_armed,
+        )
 
         # The hourly run is also the routine's caretaker: it retries undelivered
         # messages, keeps the logs small, and notices a daily collection that stopped.
         flush_outbox()
         rotate_logs()
         health.check_overdue({"collect": COLLECT_OVERDUE})
-        if market_phase() == "closed":
+        phase = market_phase()
+        if phase != "open":
+            # For a run started by hand, which would otherwise end without a word. In the
+            # hourly job's log the timed line also shows that the job ran (the machine
+            # was awake).
+            typer.echo(
+                f"{datetime.now():%Y-%m-%d %H:%M} the US market is closed: armed orders go "
+                f"out on weekdays, {FIRST_ORDER:%H:%M} to {LAST_ORDER:%H:%M} New York time"
+            )
+        if phase == "closed":
             return  # every hour, all week: stay off the database outside the session
         try:
             with health.watched("trading job", ignore=(duckdb.IOException,), busy_threshold=3):

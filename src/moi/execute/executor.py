@@ -31,10 +31,16 @@ Hard rails, enforced in code and tested in tests/test_executor.py:
        (execute/backstop.py) is cancelled, and the sale is held if that cannot be
        confirmed: two sell orders on one position could sell it twice.
 
-Sizing is computed from LIVE broker state at execution time (held quantity times latest
-close over ACCOUNT net liquidation — weights everywhere are shares of the whole account,
+Sizing is computed from LIVE broker state at execution time (held quantity times the price
+now over ACCOUNT net liquidation — weights everywhere are shares of the whole account,
 the basis the risk policy caps), never from the weights stored on the suggestion — a stale or
 fresh-build suggestion can therefore never double-buy an existing position.
+
+An order is priced from the price at the moment it is sent (the broker's mark for a share
+held, a fresh quote otherwise; the last stored close when neither is known), and a one-day
+order still unfilled at a later run is cancelled and sent again at the price then
+(``reprice_working``): a limit set from an earlier price rests away from the market after
+a move and does not fill.
 
 Every order is journaled to ``orders`` before submission. A failure AFTER placement
 marks the order 'unknown' (not 'error'): it keeps consuming daily-cap budget and keeps
@@ -45,6 +51,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import time
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -58,7 +65,16 @@ from moi.runlog import new_run_id
 
 log = get_logger(__name__)
 
-SLIPPAGE_GUARD = 0.01  # limit price: last close ±1%
+SLIPPAGE_GUARD = 0.01  # limit price: the price now ±1%
+# The armed run always connects under one client id: the broker lets only the client that
+# placed an order cancel it, and a later run must be able to re-price an unfilled one.
+TRADE_CLIENT_OFFSET = 951  # past the per-process offsets (0..899) and the stops' id (950)
+CANCEL_POLLS = 20  # half-second waits for the broker to confirm a cancellation
+CANCELLED = ("Cancelled", "ApiCancelled")  # the broker's two words for a cancelled order
+# Written on an order before its cancellation is asked for, so that a cancellation seen
+# only at a later run is known to be moi's own and not one made by hand.
+CANCEL_REQUESTED = "cancel requested for a new price"
+RECONNECT_WAIT = 2.0  # seconds before the one retry of the trading connection
 # What the broker's first answer to an order can be. No durable id and still pending:
 # TWS has not passed it on (it may be holding it behind a dialog, or the login cannot
 # trade). No durable id and already ended: the broker turned it down.
@@ -188,8 +204,9 @@ def plan_order(
     orders (and the batch so far) already used of the daily cap; read from the journal
     when not given. ``cash`` is the cash free for this order; it sizes a purchase of
     the cash ETF, which takes what is there and comes back for the rest.
-    ``broker_price`` is the broker's own price for a share already held: an order is
-    never sized or priced from a stored close that disagrees with it.
+    ``broker_price`` is the price now: the broker's own mark for a share already held,
+    or a fresh quote. When it is known the order is sized and priced from it; an order
+    is never sized or priced from a stored close that disagrees with it.
     """
     settings = get_settings()
 
@@ -241,6 +258,11 @@ def plan_order(
             f"${broker_price:,.2f} (a split, or bad data) — the order waits until prices "
             "are refreshed (`moi collect prices`)"
         )
+
+    # The price now, when it is known: a limit set from yesterday's close rests away
+    # from the market after a gap, and the order does not fill.
+    if broker_price is not None and broker_price > 0 and math.isfinite(broker_price):
+        price = float(broker_price)
 
     if net_liquidation <= 0:
         raise SafetyError("net liquidation is not positive — refusing to size orders")
@@ -386,26 +408,39 @@ def check_cash(plan: PlannedOrder, *, cash: float, already_buying: float) -> Non
 
 
 def journaled_today(con: duckdb.DuckDBPyConnection) -> float:
-    """Dollar total of today's journaled orders (everything except confirmed errors)."""
+    """Dollar total of today's journaled orders (everything except confirmed errors).
+
+    An order that ended unfilled (cancelled, or re-priced and sent again) moved no money:
+    only its filled share counts. One that may still be live counts in full.
+    """
     from moi.db import scalar
 
     return float(
         scalar(
             con,
-            """SELECT coalesce(sum(est_value), 0) FROM orders
+            """SELECT coalesce(sum(CASE WHEN status IN ('expired', 'cancelled')
+                                        THEN est_value * coalesce(filled_qty, 0)
+                                             / nullif(quantity, 0)
+                                        ELSE est_value END), 0)
+               FROM orders
                WHERE created_at >= current_date AND status != 'error'""",
         )
     )
 
 
 def journal_order(
-    con: duckdb.DuckDBPyConnection, plan: PlannedOrder, account: str, status: str, detail: str = ""
+    con: duckdb.DuckDBPyConnection,
+    plan: PlannedOrder,
+    account: str,
+    status: str,
+    detail: str = "",
+    tif: str | None = None,
 ) -> str:
     order_id = new_run_id()
     con.execute(
         """INSERT INTO orders (order_id, suggestion_id, created_at, account, ticker, side,
-                               quantity, limit_price, est_value, status, detail, part)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                               quantity, limit_price, est_value, status, detail, part, tif)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
             order_id,
             plan.suggestion_id,
@@ -419,6 +454,7 @@ def journal_order(
             status,
             detail,
             plan.partial,
+            tif,
         ],
     )
     return order_id
@@ -441,12 +477,16 @@ def sync_fills(
     day. An order for a suggestion in ``retry`` that was placed before ``session_end``
     and is now cancelled lapsed unfilled at the close: it is marked ``expired`` and its
     suggestion goes back on the work list, to be re-priced at the next open. An order
-    cancelled during its own session was cancelled by hand and stays cancelled.
+    cancelled during its own session was cancelled by hand and stays cancelled. A
+    one-day order from before ``session_end`` that the broker no longer lists at all (it
+    forgets a day's orders when it restarts) ended with its session and is treated the
+    same way.
     """
     from moi.ingest.ibkr import ib_connection
 
     open_rows = con.execute(
-        """SELECT order_id, perm_id, ib_order_id, ticker, created_at, suggestion_id, quantity
+        """SELECT order_id, perm_id, ib_order_id, ticker, created_at, suggestion_id, quantity,
+                  tif, detail
            FROM orders WHERE status IN ('submitted', 'unknown')"""
     ).fetchall()
     if not open_rows:
@@ -457,16 +497,20 @@ def sync_fills(
         ib.reqAllOpenOrders()
         ib.sleep(1)
         trades = list(ib.trades())
+        listed = True  # whether the broker's list of ended orders came back
         try:
             trades += list(ib.reqCompletedOrders(apiOnly=False))
         except Exception as exc:  # older gateways may not support it — degrade
+            listed = False
             log.warning("completed_orders_unavailable", error=str(exc)[:120])
         by_perm = {t.order.permId: t for t in trades if t.order.permId}
         by_order_id = {t.order.orderId: t for t in trades if t.order.orderId}
         executed = _executions(ib)
         executed_by_order = {(e.symbol, e.order_id): e for e in executed.values() if e.order_id}
 
-        for order_id, perm_id, ib_order_id, ticker, created_at, suggestion_id, qty in open_rows:
+        for row in open_rows:
+            (order_id, perm_id, ib_order_id, ticker, created_at, suggestion_id, qty, tif) = row[:8]
+            asked_to_cancel = row[8] == CANCEL_REQUESTED
             trade = by_perm.get(perm_id) if perm_id else None
             if trade is None and ib_order_id:
                 # Order ids are per client session and repeat across sessions: accept a
@@ -480,6 +524,47 @@ def sync_fills(
                 # its permId was known is found through its executions, which carry both.
                 done = executed_by_order.get((ticker, ib_order_id))
                 trade = by_perm.get(done.perm_id) if done is not None else None
+            if trade is None and listed and _ended_unseen(tif, perm_id, created_at, session_end):
+                # The broker acknowledged it, its session is over and it is not listed any
+                # more: it cannot be live. Its executions, when the broker still has them,
+                # say what it filled; the next order is sized from the live position
+                # either way, so nothing is sold or bought twice.
+                done = executed.get(perm_id)
+                shares = float(done.shares) if done is not None else 0.0
+                if done is not None and shares >= float(qty or 0) > 0:
+                    con.execute(
+                        """UPDATE orders SET status = 'filled', filled_at = ?, fill_price = ?,
+                           filled_qty = ?, detail = ? WHERE order_id = ?""",
+                        [datetime.now(), done.price, shares, "Filled", order_id],
+                    )
+                    results.append(
+                        f"{ticker}: FILLED @ {done.price if done.price is not None else '?'}"
+                    )
+                    continue
+                part_fill = f" after {shares:g} of {qty:g} shares" if shares else ""
+                con.execute(
+                    """UPDATE orders SET status = 'expired', detail = ?, filled_qty = ?,
+                       fill_price = ?, filled_at = ? WHERE order_id = ?""",
+                    [
+                        "its session ended; the broker no longer lists it" + part_fill,
+                        shares or None,
+                        done.price if done is not None and shares else None,
+                        datetime.now() if shares else None,
+                        order_id,
+                    ],
+                )
+                if suggestion_id in retry:
+                    con.execute(
+                        "UPDATE suggestions SET status = 'APPROVED' "
+                        "WHERE id = ? AND status = 'EXECUTED'",
+                        [suggestion_id],
+                    )
+                results.append(
+                    f"{ticker}: EXPIRED{part_fill} — a one-day order from a session that has "
+                    "ended; the broker no longer lists it. What is left is re-priced at the "
+                    "next open"
+                )
+                continue
             if trade is None:
                 age_h = (datetime.now() - created_at).total_seconds() / 3600
                 stuck = " — STUCK: check TWS, then `moi orders --resolve` it" if age_h > 24 else ""
@@ -520,19 +605,27 @@ def sync_fills(
                     "WHERE order_id = ?",
                     [filled, datetime.now(), price, order_id],
                 )
-            if _lapsed(st.status, trade, created_at, session_end) and suggestion_id in retry:
+            # A cancellation moi asked for (to re-price the order) and saw confirmed only
+            # now is not a cancel by hand: what is left goes back on the list too.
+            repriced = asked_to_cancel and st.status in CANCELLED
+            lapsed = _lapsed(st.status, trade, created_at, session_end)
+            if (lapsed or repriced) and suggestion_id in retry:
+                reason = (
+                    "unfilled at the close" if lapsed else "re-priced: cancelled for a new price"
+                )
                 con.execute(
                     "UPDATE orders SET status = 'expired', detail = ? WHERE order_id = ?",
-                    ["unfilled at the close" + part_fill, order_id],
+                    [reason + part_fill, order_id],
                 )
                 con.execute(
                     "UPDATE suggestions SET status = 'APPROVED' "
                     "WHERE id = ? AND status = 'EXECUTED'",
                     [suggestion_id],
                 )
+                when = "at the next open" if lapsed else "at the price now"
                 results.append(
-                    f"{ticker}: EXPIRED{part_fill or ' unfilled'} — the rest is re-priced at "
-                    "the next open (revoke it on the approval page to stop it)"
+                    f"{ticker}: EXPIRED{part_fill or ' unfilled'} — the rest is re-priced "
+                    f"{when} (revoke it on the approval page to stop it)"
                 )
                 continue
             con.execute(
@@ -660,6 +753,17 @@ def _lapsed(status: str, trade: object, created_at: datetime, session_end: datet
     return cancelled is None or cancelled >= session_end - LATE_CANCEL
 
 
+def _ended_unseen(
+    tif: str | None, perm_id: int | None, created_at: datetime, session_end: datetime | None
+) -> bool:
+    """A one-day order the broker took (it has a permId) before a close that has passed.
+
+    Such an order cannot be live any more. One sent on another footing (good till
+    cancelled, or journaled before its lifetime was recorded) is left to be looked at.
+    """
+    return bool(tif == "DAY" and perm_id and session_end is not None and created_at < session_end)
+
+
 def _pick_account(configured: str | None, accounts: list[str]) -> str:
     """The account orders go to: it must be one this broker session actually manages."""
     if not accounts:
@@ -734,6 +838,199 @@ def pending_buys(con: duckdb.DuckDBPyConnection) -> float:
     return float(row[0]) * (1 + SLIPPAGE_GUARD) if row else 0.0
 
 
+def _quotes(tickers: Collection[str]) -> dict[str, float]:
+    """Fresh quotes for ``tickers``; empty when the source does not answer."""
+    try:
+        from moi.ingest.quotes import latest_prices
+
+        return latest_prices(tickers)
+    except Exception as exc:  # pricing falls back to the broker's mark or the stored close
+        log.warning("quotes_unavailable", error=str(exc)[:120])
+        return {}
+
+
+@contextlib.contextmanager
+def _trading_connection(armed: bool) -> Any:
+    """The broker session orders are placed in. The armed run always uses one client id,
+    so a later run can cancel and re-price what an earlier one sent."""
+    from moi.ingest.ibkr import ib_connection
+
+    # ``strict``: a session whose start-up requests (positions, orders) did not all come
+    # back is refused. Orders are sized from the positions, and an empty list read as
+    # "nothing held" would buy a position a second time.
+    client_id = get_settings().ibkr.client_id + TRADE_CLIENT_OFFSET if armed else None
+    with contextlib.ExitStack() as stack:
+        try:
+            ib = stack.enter_context(ib_connection(client_id=client_id, strict=True))
+        except ConnectionError:
+            if not armed:
+                raise
+            # The broker frees a client id a moment after the last session under it ends
+            # (the re-pricing step, just before the send): try once more.
+            time.sleep(RECONNECT_WAIT)
+            ib = stack.enter_context(ib_connection(client_id=client_id, strict=True))
+        yield ib
+
+
+def reprice_working(
+    con: duckdb.DuckDBPyConnection,
+    retry: Collection[str],
+    *,
+    wide: Collection[str] = (),
+) -> list[str]:
+    """Check every one-day order still live against the price now.
+
+    An order of the armed batch (``retry``) that has not filled since an earlier run,
+    and whose limit is on the wrong side of the price now (a sell above it, a buy below
+    it), will not fill where it is. It is cancelled, and once the broker confirms the
+    cancellation it is marked ``expired`` with its suggestion back on the work list:
+    the send that follows sizes it from the live position and prices it from the price
+    now. Shares it filled before the cancellation are recorded. An order whose limit
+    can still fill is left alone, and so is one whose cancellation the broker has not
+    confirmed (it keeps blocking its ticker; the fill sync settles it when the broker
+    does). Nothing is sent here, and nothing is cancelled where the send that follows is
+    not allowed (kill switch, order placement off). ``wide`` names the stop exits, which
+    carry the wider slippage.
+    """
+    rows = [
+        row
+        for row in con.execute(
+            """SELECT order_id, perm_id, ticker, side, quantity, limit_price, suggestion_id
+               FROM orders
+               WHERE status = 'submitted' AND tif = 'DAY' AND perm_id IS NOT NULL"""
+        ).fetchall()
+        if row[6] in retry
+    ]
+    settings = get_settings()
+    if not rows or kill_switch_on(con) or settings.ibkr.readonly:
+        return []  # where nothing may be sent, nothing at the broker is touched
+    quotes = _quotes([row[2] for row in rows])
+    results: list[str] = []
+    with _trading_connection(True) as ib:
+        account = _pick_account(settings.ibkr.account, list(ib.managedAccounts()))
+        price_now = {**quotes, **broker_marks(ib, account)}
+        ib.reqOpenOrders()  # this client's own orders: the only ones it may cancel
+        ib.sleep(1)
+        own = settings.ibkr.client_id + TRADE_CLIENT_OFFSET
+        mine = {
+            t.order.permId: t
+            for t in ib.openTrades()
+            if t.order.permId and getattr(t.order, "clientId", own) == own
+        }
+        for order_id, perm_id, ticker, side, qty, limit, suggestion_id in rows:
+            trade = mine.get(perm_id)
+            if trade is None:
+                continue  # filled, ended, or sent by another session: sync_fills settles it
+            now = price_now.get(ticker)
+            if not now or not limit:
+                results.append(f"{ticker}: still working; no price now to check it against")
+                continue
+            if (side == "SELL" and limit <= now) or (side == "BUY" and limit >= now):
+                continue  # the limit can fill at the price now
+            slippage = STOP_SLIPPAGE if suggestion_id in wide else SLIPPAGE_GUARD
+            fresh = round(now * (1 - slippage) if side == "SELL" else now * (1 + slippage), 2)
+            # Stamped first: if this run ends before the broker answers, the next fill
+            # sync still knows the cancellation was moi's own.
+            con.execute(
+                "UPDATE orders SET detail = ? WHERE order_id = ?", [CANCEL_REQUESTED, order_id]
+            )
+            status = _cancel_and_wait(ib, trade)
+            filled = _filled_shares(trade)
+            price = getattr(trade.orderStatus, "avgFillPrice", None) or None
+            if status == "Filled" or filled >= float(qty) > 0:
+                con.execute(
+                    """UPDATE orders SET status = 'filled', filled_at = ?, fill_price = ?,
+                       filled_qty = ?, detail = ? WHERE order_id = ?""",
+                    [datetime.now(), price, filled or qty, "Filled", order_id],
+                )
+                results.append(f"{ticker}: FILLED @ {price if price is not None else '?'}")
+                continue
+            if status != "Cancelled":
+                results.append(
+                    f"{ticker}: still working at {limit:g} against {now:.2f} now; its "
+                    "cancellation is not confirmed yet, so nothing new is sent for it. It "
+                    "is checked again at the next run"
+                )
+                continue
+            part_fill = f" after {filled:g} of {qty:g} shares" if filled else ""
+            con.begin()
+            try:
+                con.execute(
+                    """UPDATE orders SET status = 'expired', detail = ?, filled_qty = ?,
+                       fill_price = ?, filled_at = ? WHERE order_id = ?""",
+                    [
+                        f"re-priced: limit {limit:g} against {now:.2f} now" + part_fill,
+                        filled or None,
+                        price if filled else None,
+                        datetime.now() if filled else None,
+                        order_id,
+                    ],
+                )
+                con.execute(
+                    "UPDATE suggestions SET status = 'APPROVED' "
+                    "WHERE id = ? AND status = 'EXECUTED'",
+                    [suggestion_id],
+                )
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
+            results.append(
+                f"{ticker}: RE-PRICED — {side.lower()} limit {limit:g} was not reachable at "
+                f"{now:.2f}{part_fill}; cancelled, and sent again at about {fresh:g}"
+            )
+            log.info("order_repriced", ticker=ticker, old=limit, now=now)
+    return results
+
+
+def _filled_shares(trade: Any) -> float:
+    """Shares an order has filled: the larger of its status and its own executions."""
+    reported = float(getattr(trade.orderStatus, "filled", 0) or 0)
+    fills = getattr(trade, "fills", None) or []
+    return max(reported, sum(float(f.execution.shares) for f in fills))
+
+
+def cancel_confirmed(ib: Any, trade: Any) -> bool:
+    """Whether the broker itself says this order is cancelled.
+
+    The client library marks an order cancelled on any error the broker returns for it,
+    and that includes a refused cancellation of an order that is still live. So the
+    status alone is not trusted: the open orders are asked for again, and an order still
+    on that list is not cancelled.
+    """
+    if str(trade.orderStatus.status or "") not in CANCELLED:
+        return False
+    perm, number = trade.order.permId, getattr(trade.order, "orderId", None)
+    for other in ib.reqOpenOrders() or []:
+        if (perm and other.order.permId == perm) or (
+            not perm and number and getattr(other.order, "orderId", None) == number
+        ):
+            return False
+    return True
+
+
+def _cancel_and_wait(ib: Any, trade: Any) -> str:
+    """Ask the broker to cancel one live order.
+
+    Returns ``Filled``, ``Cancelled`` (the broker confirms it is gone) or an empty string:
+    not confirmed, the order may still be live.
+    """
+    status = str(trade.orderStatus.status or "")
+    if status == "Filled":
+        return status
+    if status != "PendingCancel":  # one already being cancelled is not asked twice
+        ib.cancelOrder(trade.order)
+    for _ in range(CANCEL_POLLS):
+        status = str(trade.orderStatus.status or "")
+        if status == "Filled" or status in CANCELLED:
+            break
+        ib.sleep(0.5)
+    status = str(trade.orderStatus.status or "")
+    if status == "Filled":
+        return status
+    return "Cancelled" if cancel_confirmed(ib, trade) else ""
+
+
 def execute_approved(
     con: duckdb.DuckDBPyConnection,
     confirm: Callable[[str, list[PlannedOrder]], bool] | None = None,
@@ -756,7 +1053,6 @@ def execute_approved(
     from moi.execute.backstop import release
     from moi.execute.queue import approved_unexecuted
     from moi.execute.standing import open_stop_ids, standing
-    from moi.ingest.ibkr import ib_connection
 
     settings = get_settings()
     work = approved_unexecuted(con)
@@ -781,7 +1077,9 @@ def execute_approved(
         )
 
     results: list[str] = []
-    with ib_connection() as ib:
+    tif = "DAY" if armed else "GTC"
+    quotes = _quotes([ticker for _sid, ticker, *_ in work])
+    with _trading_connection(armed) as ib:
         accounts = list(ib.managedAccounts())
         account = _pick_account(settings.ibkr.account, accounts)
         # Paper is a property of the broker session, never of a label in the config: a
@@ -822,7 +1120,8 @@ def execute_approved(
                 held[p.contract.symbol] = held.get(p.contract.symbol, 0.0) + float(p.position)
         # A buy sent an hour ago that has not filled has not left the cash balance yet.
         cash = float(summary.get("TotalCashValue", 0) or 0) - pending_buys(con)
-        marks = broker_marks(ib, account)
+        # The price now: the broker's mark for a share held, a fresh quote otherwise.
+        price_now = {**quotes, **broker_marks(ib, account)}
 
         # One order per ticker: sizing reads the holdings once, so a second approved
         # suggestion for the same name (last week's, or a rerun) would buy the full
@@ -873,7 +1172,7 @@ def execute_approved(
                     spent_today=batch_total,
                     slippage=STOP_SLIPPAGE if is_stop else SLIPPAGE_GUARD,
                     cash=cash - buy_total,
-                    broker_price=marks.get(ticker),
+                    broker_price=price_now.get(ticker),
                 )
                 check_cash(plan, cash=cash, already_buying=buy_total)
                 batch_total += plan.est_value
@@ -915,7 +1214,7 @@ def execute_approved(
             if kill_switch_on(con):
                 results.append(f"HALTED before {plan.ticker}: kill switch flipped ON")
                 break
-            order_id = journal_order(con, plan, account, "submitted")
+            order_id = journal_order(con, plan, account, "submitted", tif=tif)
             placed = False
             try:
                 contract = Stock(plan.ticker, "SMART", "USD")
@@ -923,7 +1222,7 @@ def execute_approved(
                     plan.side,
                     plan.quantity,
                     plan.limit_price,
-                    tif="DAY" if armed else "GTC",
+                    tif=tif,
                     account=account,
                 )
                 # Conservative: once placeOrder is invoked the order may have reached

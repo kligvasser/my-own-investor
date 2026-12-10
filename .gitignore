@@ -4,16 +4,25 @@
 !.env.example
 config/settings.local.yaml
 config/*.local.yaml
+.streamlit/secrets.toml
+*.pem
+*.key
+*.p12
 
 # --- Private outputs (personal portfolio data — never commit) ---
 reports/
 
 # --- App data ---
+# The database, logs and flag files live under data/. The schema itself is source:
+# src/moi/migrations/*.sql is tracked, and a fresh install needs every file there.
 *.db
 *.db-wal
 *.db-shm
 *.sqlite
 *.sqlite3
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp/
 data/
 *.log
 logs/

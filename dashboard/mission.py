@@ -148,8 +148,8 @@ def _command_deck() -> None:
                 _launch(key)
             st.caption(spec.blurb)
 
-    utility = ["watch", "orders-sync", "ibkr-ping", "ml-train"]
-    cols = st.columns(4)
+    utility = ["send-armed", "watch", "orders-sync", "ibkr-ping", "ml-train"]
+    cols = st.columns(len(utility))
     for col, key in zip(cols, utility, strict=True):
         spec = ops.JOBS[key]
         with col:
