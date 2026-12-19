@@ -306,7 +306,9 @@ done, routine.
 
 - **Alerts** (`orchestrator/watch.py`) run with the daily collection. Rule breaches,
   stuck orders and broken checks are SOS; the rest go out together as notices. Each is
-  sent once per cool-down.
+  sent once per cool-down. The reminder about an approval that was never executed
+  covers only approvals that can still be sent: not one from before the latest weekly
+  run, and not one older than the executor accepts.
 - **Job health** (`schedule/health.py`). Every scheduled run reports its outcome. A job
   that starts failing raises one SOS, stays quiet while it keeps failing, and sends one
   message when it works again. A data source alerts after two bad days in a row, so a
@@ -339,7 +341,7 @@ DuckDB allows one writer, so only one `moi` pipeline process runs at a time.
 | SEC EDGAR | 13F whale holdings, insider Form 4 |
 | FRED | Rates, inflation, jobs, credit spreads, oil, dollar |
 | RSS feeds | News stories for White Swan and the digests |
-| Polymarket | Event probabilities |
+| Polymarket (Gamma for metadata, the Data API for daily history) | Event probabilities |
 | last30days engine | Community sentiment |
 | Quiver / Unusual Whales (optional) | Congressional trades |
 

@@ -1,8 +1,11 @@
-"""Polymarket collector (public Gamma + CLOB APIs, no auth).
+"""Polymarket collector (public Gamma + Data APIs, no auth).
 
 For each slug in ``config/polymarket.yaml``: resolve market metadata and the YES-outcome
-CLOB token via Gamma, then pull the daily price (= probability) history from the CLOB
+token via Gamma, then pull the daily price (= probability) history from the Data API's
 prices-history endpoint. Stored as ``polymarket_markets`` + ``polymarket_series``.
+
+The history used to come from ``clob.polymarket.com/prices-history``; Polymarket retired
+that endpoint in December 2026 (it answers 410 and names this one).
 """
 
 from __future__ import annotations
@@ -27,7 +30,8 @@ from moi.runlog import track_run
 log = get_logger(__name__)
 
 GAMMA_URL = "https://gamma-api.polymarket.com/markets"
-CLOB_HISTORY_URL = "https://clob.polymarket.com/prices-history"
+HISTORY_URL = "https://data-api.polymarket.com/v2/prices-history"
+HISTORY_PAGES = 20  # a daily series fits in one page; this only bounds the loop
 
 
 @dataclass(frozen=True)
@@ -85,10 +89,16 @@ def parse_market_metadata(payload: list[dict[str, Any]]) -> dict[str, Any] | Non
 
 
 def parse_history(payload: dict[str, Any]) -> list[tuple[Any, float]]:
-    """Convert a CLOB prices-history payload to daily (date, prob) points (last per day)."""
+    """Convert a prices-history payload to daily (date, prob) points (last per day).
+
+    Reads the Data API's shape (``data`` with ``timestamp`` and ``price``) and the retired
+    endpoint's (``history`` with ``t`` and ``p``).
+    """
     points: dict[Any, float] = {}
-    for item in payload.get("history", []):
-        ts, price = item.get("t"), item.get("p")
+    items = payload.get("data") or payload.get("history") or []
+    for item in sorted(items, key=lambda i: i.get("timestamp", i.get("t")) or 0):
+        ts = item.get("timestamp", item.get("t"))
+        price = item.get("price", item.get("p"))
         if ts is None or price is None:
             continue
         day = datetime.fromtimestamp(int(ts), tz=UTC).date()
@@ -153,16 +163,22 @@ def _collect_market(
     if not meta.get("token_id"):
         log.warning("polymarket_no_token", slug=market.slug)
         return 0
-    hist = client.get(
-        CLOB_HISTORY_URL,
-        params={
-            "market": meta["token_id"],
-            "interval": "max",
-            "fidelity": 1440,  # daily resolution
-        },
-    )
-    hist.raise_for_status()
-    written = upsert_series(con, market.slug, parse_history(hist.json()))
+    items: list[dict[str, Any]] = []
+    params: dict[str, Any] = {
+        "token_id": meta["token_id"],
+        "interval": "max",
+        "bucket_seconds": 86400,  # daily resolution
+    }
+    for _ in range(HISTORY_PAGES):
+        hist = client.get(HISTORY_URL, params=params)
+        hist.raise_for_status()
+        payload = hist.json()
+        items += payload.get("data") or []
+        paging = payload.get("pagination") or {}
+        if not paging.get("has_more") or not paging.get("next_cursor"):
+            break
+        params = {**params, "cursor": paging["next_cursor"]}
+    written = upsert_series(con, market.slug, parse_history({"data": items}))
     log.info("polymarket_stored", slug=market.slug, points=written)
     return written
 

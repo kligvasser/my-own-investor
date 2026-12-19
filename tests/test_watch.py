@@ -86,6 +86,29 @@ def test_stuck_order_and_stale_approval_alerts(db) -> None:
     assert kinds == {"stuck_order", "stale_approval"}
 
 
+def test_an_approval_that_can_no_longer_be_sent_is_not_reminded_about(db) -> None:
+    """One from before the latest weekly run, or older than the executor accepts."""
+    from datetime import datetime, timedelta
+
+    from moi.orchestrator.watch import execution_alerts
+
+    def approved(sid: str, ticker: str, days_ago: float) -> None:
+        when = datetime.now() - timedelta(days=days_ago)
+        db.execute(
+            """INSERT INTO suggestions (id, created_at, week_end, ticker, action, status,
+               decided_at) VALUES (?, ?, '2026-07-01', ?, 'BUY', 'APPROVED', ?)""",
+            [sid, when, ticker, when],
+        )
+
+    approved("old-run", "AAA", 6)  # a later run replaced the plan it belonged to
+    approved("latest", "BBB", 4)
+    assert [a.key for a in execution_alerts(db)] == ["latest"]
+
+    db.execute("DELETE FROM suggestions")
+    approved("expired", "CCC", 9)  # past the executor's limit: it would be refused
+    assert execution_alerts(db) == []
+
+
 def test_one_broken_check_does_not_silence_the_others(db, monkeypatch) -> None:
     """A config typo in one trigger must not cost a stop or drawdown alert."""
     from moi.orchestrator import watch

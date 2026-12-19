@@ -114,10 +114,17 @@ def execution_alerts(con: duckdb.DuckDBPyConnection) -> list[Alert]:
                  AND created_at < current_timestamp - INTERVAL 24 HOUR"""
         ).fetchall()
     ]
+    # Only an approval that can still be sent is worth a reminder: one from before the
+    # latest weekly run, or older than the executor accepts, will never go out, and
+    # reminding about it every day is noise.
+    from moi.execute.executor import MAX_APPROVAL_AGE_DAYS, outdated_suggestions
+
+    outdated = outdated_suggestions(con)
     alerts += [
         Alert(
             "stale_approval",
-            f"suggestion {t} {action} approved {age_d:.0f}d ago but never executed (expires at 7d)",
+            f"suggestion {t} {action} approved {age_d:.0f}d ago but never executed "
+            f"(expires at {MAX_APPROVAL_AGE_DAYS}d)",
             key=sid,
         )
         for sid, t, action, age_d in con.execute(
@@ -130,6 +137,7 @@ def execution_alerts(con: duckdb.DuckDBPyConnection) -> list[Alert]:
                                    AND o.status NOT IN ('error', 'expired')
                                    AND NOT coalesce(o.part, FALSE))"""
         ).fetchall()
+        if sid not in outdated and age_d <= MAX_APPROVAL_AGE_DAYS
     ]
     return alerts
 

@@ -529,6 +529,13 @@ account-level risk control. The ranking still proposes; these layers decide.
   key files and Streamlit secrets. Checked read-only against live TWS: the fixed
   client id connects and reconnects at once, with a complete start-up. Not yet seen
   live: an actual cancel and re-send. Tests 410 → 417.
+- [x] **Scan after a week offline** (2026-12-19): Polymarket retired the CLOB
+  `prices-history` endpoint (it answers 410), so the prediction-market series stopped
+  on 10 December; the collector now reads the Data API (`token_id`, `bucket_seconds`,
+  paged) and parses both shapes. The stale-approval reminder fired for every approved
+  suggestion from an earlier run and for approvals past the executor's age limit, none
+  of which can be sent (31 reminders in a week for one real case); it now covers only
+  approvals that can still go out. Tests 417 → 418.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has

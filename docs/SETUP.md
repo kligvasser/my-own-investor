@@ -206,6 +206,21 @@ One-time setup for unattended orders:
 - TWS, *Global Configuration → API → Settings*: **Read-Only API** unchecked.
 - Keep the Mac awake and logged in. A job missed during sleep runs on wake.
 
+After time away (a week or more), two logins have usually lapsed, and each one stops a
+different part of the routine:
+
+- **TWS.** Without it no account snapshot is taken, the Sunday report waits and then
+  gives up, and armed orders are not sent. The daily Telegram message says "Account:
+  not read since …". Log in to TWS; the next daily job takes a fresh snapshot.
+- **Claude.** The news labelling and the weekly desk run on your Claude login, and an
+  unused login expires. The daily message then shows `collect.swan` failing, and the
+  logs say "OAuth session expired". Open Claude Code once (or run `claude` and log in);
+  the next daily job labels the backlog, or run `moi swan --extract` right away.
+
+An armed batch lapses after `arm_days` (five) and an approval after seven, so orders
+that did not go out in that time need a new report, approval and arming. `moi status`
+shows which sources are stale, and `moi risk` the account against its stops.
+
 Stopping things: **Revoke** on the approval page removes one order, `moi disarm`
 withdraws the batch, `moi standing off` withdraws the standing approval for stops and
 cancels the stop orders at the broker, `moi kill on` blocks everything,

@@ -9,8 +9,8 @@ import httpx
 import respx
 
 from moi.ingest.polymarket import (
-    CLOB_HISTORY_URL,
     GAMMA_URL,
+    HISTORY_URL,
     collect_polymarket,
     parse_history,
     parse_market_metadata,
@@ -27,11 +27,13 @@ GAMMA_PAYLOAD = [
 ]
 
 HISTORY_PAYLOAD = {
-    "history": [
-        {"t": 1751155200, "p": 0.40},  # 2025-06-29 00:00 UTC
-        {"t": 1751190000, "p": 0.42},  # 2025-06-29 09:40 UTC — later same day → wins
-        {"t": 1751241600, "p": 0.45},  # 2025-06-30 00:00 UTC
-    ]
+    "data": [
+        {"timestamp": 1751155200, "price": 0.40, "resolution_seconds": 86400},  # 2025-06-29
+        # 2025-06-29 09:40 UTC — later the same day, so it wins
+        {"timestamp": 1751190000, "price": 0.42, "resolution_seconds": 0},
+        {"timestamp": 1751241600, "price": 0.45, "resolution_seconds": 86400},  # 2025-06-30
+    ],
+    "pagination": {"limit": 10000, "offset": 0, "has_more": False, "next_cursor": None},
 }
 
 
@@ -48,6 +50,9 @@ def test_parse_history_daily_last_value() -> None:
     assert len(points) == 2
     assert points[0][1] == 0.42  # last value of the first day
     assert points[1][1] == 0.45
+    # The retired endpoint's shape still parses (stored fixtures, old payloads).
+    old = {"history": [{"t": 1751155200, "p": 0.40}, {"t": 1751241600, "p": 0.45}]}
+    assert [p for _, p in parse_history(old)] == [0.40, 0.45]
 
 
 @respx.mock
@@ -55,10 +60,12 @@ def test_collect_polymarket(db, tmp_path: Path) -> None:
     cfg = tmp_path / "polymarket.yaml"
     cfg.write_text("markets:\n  - {slug: fed-sept-2026, category: fed}\n")
     respx.get(GAMMA_URL).mock(return_value=httpx.Response(200, json=GAMMA_PAYLOAD))
-    respx.get(CLOB_HISTORY_URL).mock(return_value=httpx.Response(200, json=HISTORY_PAYLOAD))
+    history = respx.get(HISTORY_URL).mock(return_value=httpx.Response(200, json=HISTORY_PAYLOAD))
 
     written = collect_polymarket(db, config_path=cfg)
     assert written == 2
+    asked = dict(history.calls[0].request.url.params)
+    assert asked == {"token_id": "tok-yes", "interval": "max", "bucket_seconds": "86400"}
     # Idempotent re-run.
     collect_polymarket(db, config_path=cfg)
     assert db.execute("SELECT count(*) FROM polymarket_series").fetchone()[0] == 2
