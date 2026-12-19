@@ -70,7 +70,24 @@ measured record, and the record is kept up every week:
    right, or was it the market? Check your calibration: are your "strong" calls right
    more often than your "weak" ones? Compare your book with the rules' shadow book and
    the real account. Write down what you will do differently.
-4. **Collect and test.** Query the database and run your own statistics in Python. A
+4. **Mistakes and lessons.** The forecasts are scored by the ledger. The other losses
+   are not forecasts: an order that filled far from the price the owner approved on, an
+   approval that was never carried out, a job that failed for days, a decision made on
+   a number you had not checked. The brief's learning loop shows what each kind of
+   trade has made or cost in dollars, what the automatic checks found, and the lessons
+   kept so far; **Mistakes and lessons: what you owe this week** lists the findings no
+   lesson speaks for and the fixed lessons whose check fired again.
+   - For every finding without a lesson, write one (`lessons` in `proposals.json`): what
+     happened with the numbers, the cost in dollars if it can be measured (null if not;
+     never a guess), the cause, what was changed, and the check that would see it again.
+   - A lesson is `fixed` only when something was actually changed (code, a rule, the
+     owner's routine) and you can name the date. If its check fires after that date,
+     the fix did not hold: reopen it and say why.
+   - Add your own mistakes too (a wrong number passed on, a call made on a reading near
+     its line): kind `process` or `decision`, with no check when none applies.
+   - In your review, say for each open lesson what this week's plan does about it. A
+     lesson that changes nothing is not a lesson.
+5. **Collect and test.** Query the database and run your own statistics in Python. A
    claim without a number is an opinion. Examples of the work expected:
    - White Swan: does a negative verdict (two weeks or more) precede a weaker category,
      per category and overall (`swan_states` holds the weekly history)? Compare with
@@ -88,16 +105,20 @@ measured record, and the record is kept up every week:
    Use a fresh Python script per question; keep the scripts in the week folder so the
    work can be read later. State sample sizes and uncertainty; do not over-fit a few
    weeks of data.
-5. **Decide.** Build the full book: every ticker in **Must decide**, plus anything you
+6. **Decide.** Build the full book: every ticker in **Must decide**, plus anything you
    want to buy. Weights are fractions of the whole account (0.05 = 5%). To hold, give the
    current weight. To sell, give 0.
-6. **Make every call scoreable.** Each entry carries a claim the ledger can check later
+   A reading that sits near its line (a trend average, a threshold, a rank cut-off) is
+   not a reason to trade between the rule's own dates: hold, say what the rule will read
+   and when, and write down in advance what would reverse the call. Reversing a call
+   within days on such a reading is turnover, not information.
+7. **Make every call scoreable.** Each entry carries a claim the ledger can check later
    with two prices: the ticker beats or lags a benchmark (SPY, SMH, BIL or any priced
    ticker) over 7 to 365 days. A buy usually claims "beats SPY" (or "beats SMH" for a
    stock), a sell "lags BIL", a hold "beats BIL". Pick horizons you mean.
-7. **Write the plan** to `proposals.json` in the week folder (format below), then run
+8. **Write the plan** to `proposals.json` in the week folder (format below), then run
    `moi desk check` and fix what it reports until it passes.
-8. **Write your notebook entry** (append to `data/desk/notebook.md`): date, what you
+9. **Write your notebook entry** (append to `data/desk/notebook.md`): date, what you
    reviewed and learned, what you tested and the results (numbers), the decisions and
    why, open questions, and what to test next week. Keep earlier entries; summarise old
    ones when the file grows past a few hundred lines.
@@ -132,9 +153,28 @@ measured record, and the record is kept up every week:
     }
   ],
   "holdings_review": {"NVT": "EXIT — one line on why, and whether the signals agree with the rule"},
+  "lessons": [
+    {
+      "id": "stale-limits",
+      "opened_on": "2026-12-08",
+      "kind": "decision | execution | operations | process",
+      "title": "A few words naming the mistake.",
+      "what": "What happened, with the numbers.",
+      "cost_usd": 1234.0,
+      "cause": "Why it happened.",
+      "change": "What was changed because of it, or 'nothing yet'.",
+      "watch": "shortfall | lapsed | outage | outage:collect.broker | null",
+      "status": "open | fixed",
+      "fixed_on": "2026-12-10"
+    }
+  ],
   "model": "optional, interactive mode only: the model id you are running on"
 }
 ```
+
+`lessons` is optional: list only the lessons that are new or that you change this week
+(the same `id` replaces the stored one). `watch` names the check that would catch the
+mistake again; add `:text` to watch only findings that mention the text.
 
 `confidence` means: strong = several independent measured signals agree; moderate =
 mixed or thin evidence; weak = the move rests on one source or contradicts some

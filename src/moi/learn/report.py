@@ -17,10 +17,13 @@ from moi.learn.ledger import (
     score_due,
     scoreboard,
 )
+from moi.logging import get_logger
 from moi.report.suggestions import Action
 from moi.risk.engine import RiskReport
 from moi.risk.policy import RiskPolicy, get_policy
 from moi.swan.state import SwanReport
+
+log = get_logger(__name__)
 
 MARKET = "SPY"
 STOCK_HORIZON = 91
@@ -251,4 +254,15 @@ def render_learning(con: duckdb.DuckDBPyConnection, today: date | None = None) -
             if e.next_step:
                 verdict += f" → {e.next_step}"
             lines.append(f"| {e.id}: {e.hypothesis} | {e.status} | {e.detail} | {verdict} |")
+
+    # Mistakes and lessons: the losses no forecast covers (fills, lapses, outages).
+    try:
+        from moi.learn.mistakes import render_mistakes
+
+        mistakes = render_mistakes(con, today)
+    except Exception as exc:  # the ledger above is still worth showing
+        log.warning("mistakes_unavailable", error=str(exc)[:160])
+        mistakes = ""
+    if mistakes:
+        lines += ["", mistakes]
     return "\n".join(lines).strip()

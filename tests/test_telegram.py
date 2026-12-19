@@ -388,8 +388,21 @@ def test_the_day_before_the_sitting_carries_the_week_in_review(db: Any, account:
     _snapshot(db, saturday - timedelta(minutes=5), 101_970, {"XLE": 30_900})
     text = digest.compose_daily(db, saturday)
     assert "<b>The week</b>" in text and "• Account +3.0%" in text
+    assert (
+        f"{saturday - timedelta(days=7):%-d %b} to {saturday:%-d %b}" in text
+    )  # the days it spans
     assert "Sunday: log in to TWS" in text
     assert "<b>The week</b>" not in digest.compose_daily(db, saturday + timedelta(days=2))
+
+
+def test_the_week_in_review_gives_no_figure_from_an_old_reading(db: Any, account: datetime) -> None:
+    # The account was last read on the Wednesday; ten days on, a "week" built on that
+    # reading would describe an earlier week.
+    saturday = account + timedelta(days=(5 - account.weekday()) % 7 + 7)
+    text = digest.compose_daily(db, saturday)
+    assert "<b>The week</b>" in text
+    assert "• Account: not read since Wed 2 Dec, so no figure" in text
+    assert "• Account +" not in text
 
 
 def test_one_digest_a_day(db: Any, account: datetime, bot: _Bot) -> None:

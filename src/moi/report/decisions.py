@@ -136,6 +136,15 @@ def decision_outcomes(con: duckdb.DuckDBPyConnection) -> list[DecisionOutcome]:
         FROM suggestions s
         LEFT JOIN orders o ON o.suggestion_id = s.id
         WHERE s.status IN ('APPROVED', 'REJECTED', 'EXECUTED') AND s.decided_at IS NOT NULL
+          -- An approval that never traded and was replaced by a later plan for the same
+          -- ticker put no money anywhere: judging it again next to the one that did
+          -- trade counts one decision two or three times.
+          AND NOT (s.status = 'APPROVED'
+                   AND NOT EXISTS (SELECT 1 FROM orders f
+                                   WHERE f.suggestion_id = s.id AND f.status = 'filled')
+                   AND EXISTS (SELECT 1 FROM suggestions later
+                               WHERE later.ticker = s.ticker AND later.created_at > s.created_at
+                                 AND later.status IN ('APPROVED', 'EXECUTED', 'PENDING')))
         GROUP BY ALL
         ORDER BY s.decided_at, s.ticker
         """

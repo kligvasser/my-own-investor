@@ -43,3 +43,19 @@ def test_holdings_lines_carry_the_stop_distance_and_the_rule_decision(db: Any) -
     assert "1 insider selling (1 filing, $30k)" in stx
     onto = next(line for line in text.splitlines() if line.startswith("- ONTO"))
     assert "rules: hold" in onto and "no open-market insider trades" in onto
+
+
+def test_the_news_digest_works_with_no_single_stock_in_the_book(db: Any) -> None:
+    """An ETF-only book has no tickers to name: the sector feeds alone are read."""
+    from datetime import datetime
+
+    from moi.report.digests import news_digest
+
+    now = datetime.now()
+    db.execute(
+        "INSERT INTO news_items (id, ticker, title, published_at) VALUES "
+        "('n1', NULL, 'Chip orders rise', ?), ('n2', 'STX', 'A stock headline', ?)",
+        [now, now],
+    )
+    assert news_digest(db, []) == "- [SECTOR] Chip orders rise"
+    assert "- [STX] A stock headline" in news_digest(db, ["STX"])

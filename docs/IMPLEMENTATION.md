@@ -536,6 +536,20 @@ account-level risk control. The ranking still proposes; these layers decide.
   suggestion from an earlier run and for approvals past the executor's age limit, none
   of which can be sent (31 reminders in a week for one real case); it now covers only
   approvals that can still go out. Tests 417 → 418.
+- [x] **Mistakes and lessons** (2026-12-19): the ledger scores forecasts, and none of
+  the first two weeks' real losses were forecasts (limits priced from an old close, a
+  host asleep during the session, a batch that lapsed half sent, a collector failing
+  for a week unnoticed). `learn/mistakes.py` adds what the trades have made or cost by
+  kind, three checks over the journal and the run log (`shortfall`, `lapsed`,
+  `outage`) and a `lessons` table (migration 020): what happened, cost, cause, what
+  was changed, and the check that would see it again. A fixed lesson whose check fires
+  after its fix date is reported as come back. The desk owes a lesson for every
+  finding without one (a new brief section and method step) and files them through
+  `proposals.json`; the weekly report prints the result. Fixed alongside: the decision
+  review judged one decision up to three times when a plan was rebuilt before it
+  traded; the Saturday message gave a "week" figure built on a reading a week old (it
+  now says the account was not read, and otherwise names the two dates); `moi desk
+  prepare` failed when no single stock was held. Tests 418 → 433.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has

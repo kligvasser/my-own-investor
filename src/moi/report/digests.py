@@ -366,12 +366,14 @@ def _top_counter(engagement_json: str | None) -> str:
 def news_digest(con: duckdb.DuckDBPyConnection, tickers: list[str], days: int = 10) -> str:
     """Recent headlines for the given tickers plus sector feeds."""
     since = datetime.now() - timedelta(days=days)
-    placeholders = ", ".join("?" for _ in tickers)
+    # With no single stock in the book the list is empty, and "IN ()" is not valid SQL:
+    # the sector feeds alone are read.
+    named = f"ticker IN ({', '.join('?' for _ in tickers)}) OR " if tickers else ""
     rows = con.execute(
         f"""
         SELECT coalesce(ticker, 'SECTOR') AS tag, title
         FROM news_items
-        WHERE published_at > ? AND (ticker IN ({placeholders}) OR ticker IS NULL)
+        WHERE published_at > ? AND ({named}ticker IS NULL)
         ORDER BY published_at DESC LIMIT 60
         """,
         [since, *tickers],

@@ -45,6 +45,34 @@ def test_a_valid_plan_parses() -> None:
     assert book.holdings_review == {"AAA": "EXIT — the stop decides."}
 
 
+def _lesson(**changes: Any) -> dict[str, Any]:
+    return {
+        "id": "stale-limits",
+        "opened_on": "2026-12-08",
+        "kind": "execution",
+        "title": "Limits priced from an old close",
+        "what": "Sales filled 5% under the approved closes.",
+        "cost_usd": 500,
+        "cause": "The limit came from the last stored close.",
+        "change": "Orders are priced at the moment they are sent.",
+        "watch": "shortfall",
+        "status": "open",
+        **changes,
+    }
+
+
+def test_a_plan_can_carry_lessons_and_a_bad_one_stops_it() -> None:
+    raw = _book(_entry("xle", 0.05))
+    raw["lessons"] = [_lesson()]
+    (kept,) = parse_book(raw).lessons
+    assert kept.id == "stale-limits" and kept.cost_usd == 500 and kept.fixed_on is None
+
+    raw["lessons"] = [_lesson(status="fixed")]  # fixed, but not said when
+    with pytest.raises(DeskError) as err:
+        parse_book(raw)
+    assert "fixed_on" in str(err.value)
+
+
 def test_a_bad_plan_lists_every_problem() -> None:
     raw = _book(
         _entry("XLE", 5, confidence="sure"),
@@ -235,6 +263,21 @@ def test_secrets_never_reach_the_queue(db: Any, stubs: dict[str, Any]) -> None:
     weekly.run_weekly(db, with_llm=False, desk=parse_book(_book(leaky)))
     (thesis,) = db.execute("SELECT thesis FROM suggestions WHERE ticker = 'BBB'").fetchone()
     assert "SECRET123" not in thesis
+
+
+def test_the_weeks_lessons_are_kept_and_reach_the_report(db: Any, stubs: dict[str, Any]) -> None:
+    from moi.learn.mistakes import load_lessons
+    from moi.report import weekly
+
+    _seed(db, smh=[100 + i * 0.5 for i in range(260)], holdings={}, nlv=100_000)
+    raw = _book(_entry("BBB", 0.04))
+    raw["lessons"] = [_lesson(cause="see https://x.test/q?api_key=SECRET123 for more")]
+    path = weekly.run_weekly(db, with_llm=False, desk=parse_book(raw))
+
+    (kept,) = load_lessons(db)
+    assert kept.id == "stale-limits" and "SECRET123" not in kept.cause
+    text = path.read_text()
+    assert "Limits priced from an old close" in text and "SECRET123" not in text
 
 
 # --------------------------------------------------------------------------- #

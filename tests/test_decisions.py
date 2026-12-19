@@ -14,6 +14,8 @@ def _seed_prices(db: duckdb.DuckDBPyConnection) -> None:
         ("GOODT", date(2026, 7, 1), 100.0),
         ("GOODT", date(2026, 7, 29), 110.0),
         ("GOODT", date(2026, 8, 1), 120.0),
+        ("LATE", date(2026, 7, 29), 50.0),
+        ("LATE", date(2026, 8, 1), 51.0),
         ("SPY", date(2026, 7, 1), 500.0),
         ("SPY", date(2026, 7, 29), 500.0),
         ("SPY", date(2026, 8, 1), 505.0),
@@ -44,7 +46,7 @@ def test_outcomes_and_verdicts(db) -> None:
     d0 = datetime(2026, 7, 1, 10, 0)
     _suggest(db, "a1", "GOODT", "BUY", "APPROVED", d0)  # +20% vs SPY +1% → good
     _suggest(db, "r1", "GOODT", "BUY", "REJECTED", d0)  # missed the same winner → bad
-    _suggest(db, "a2", "GOODT", "BUY", "APPROVED", datetime(2026, 7, 29, 9, 0))  # 3d → early
+    _suggest(db, "a2", "LATE", "BUY", "APPROVED", datetime(2026, 7, 29, 9, 0))  # 3d → early
     _suggest(db, "a3", "NOPRICE", "SELL", "APPROVED", d0)  # no price history → no-data
 
     by_id = {o.suggestion_id: o for o in decision_outcomes(db)}
@@ -61,6 +63,14 @@ def test_outcomes_and_verdicts(db) -> None:
     assert card["approval_hits"] == (1, 1)
     assert card["rejection_hits"] == (0, 1)
     assert card["too_early"] == 1
+
+
+def test_an_approval_replaced_before_it_traded_is_judged_once(db) -> None:
+    _seed_prices(db)
+    _suggest(db, "old", "GOODT", "BUY", "APPROVED", datetime(2026, 7, 1, 10, 0))  # never sent
+    _suggest(db, "new", "GOODT", "BUY", "EXECUTED", datetime(2026, 7, 2, 10, 0))  # the one sent
+    _suggest(db, "no", "GOODT", "BUY", "REJECTED", datetime(2026, 7, 1, 10, 0))  # a real choice
+    assert {o.suggestion_id for o in decision_outcomes(db)} == {"new", "no"}
 
 
 def test_fill_price_beats_close(db) -> None:

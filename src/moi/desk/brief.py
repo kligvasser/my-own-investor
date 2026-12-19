@@ -104,6 +104,21 @@ def _actions_table(plan_actions: list[Action]) -> str:
     return "\n".join(lines)
 
 
+def lessons_owed(con: duckdb.DuckDBPyConnection) -> str:
+    """Findings no lesson speaks for yet, and fixed lessons whose check fired again."""
+    from moi.learn.mistakes import lessons_due, load_lessons
+
+    due = lessons_due(con)
+    kept = load_lessons(con)
+    head = (
+        f"{len(kept)} lesson(s) are kept (the table is in the learning loop above). "
+        "Say in your review what this week's plan does about each open one."
+    )
+    if not due:
+        return head + "\n\nNothing new from the checks."
+    return head + "\n\n" + "\n".join(f"- {line}" for line in due)
+
+
 def swan_record(con: duckdb.DuckDBPyConnection) -> str:
     """How White Swan's verdicts have done so far, category by category.
 
@@ -230,6 +245,8 @@ def write_brief(con: duckdb.DuckDBPyConnection, plan: WeeklyPlan) -> Path:
         desk_calls(con),
         "## Learning loop (all rules, attribution, shadow book)",
         render_learning(con) or "nothing yet",
+        "## Mistakes and lessons: what you owe this week",
+        lessons_owed(con),
         "## Decision review (approvals marked to market)",
         decisions_digest(con),
         "## Data map (read-only; tables you can query)",

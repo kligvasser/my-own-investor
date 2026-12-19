@@ -33,6 +33,7 @@ from moi.ingest.moves import detect_external_moves, match_moves_to_suggestions
 from moi.ingest.quality import check_freshness
 from moi.learn.attribution import store_target_book
 from moi.learn.ledger import record
+from moi.learn.mistakes import store_lessons
 from moi.learn.report import record_weekly, render_learning
 from moi.logging import get_logger
 from moi.ml.composite import latest_scores
@@ -349,6 +350,8 @@ def run_weekly(
             record_weekly(con, rules_plan.actions, plan.core, plan.risk, plan.swan)
             if desk is not None:
                 record(con, desk_claims(desk))
+                # What the desk learned this week, kept for every later week to answer to.
+                store_lessons(con, desk.lessons)
             # The book the rules asked for includes what they leave alone: holdings
             # outside the universe stay in it, or the shadow would look better or worse
             # for positions no rule could have changed.

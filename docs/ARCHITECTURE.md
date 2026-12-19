@@ -263,6 +263,36 @@ proof.
 Only exits that forecast something are claimed: a trailing stop and a closed trend
 gate. An exit forced by the ladder or a blind account says nothing about the stock.
 
+### Mistakes and lessons
+
+The ledger scores forecasts. Most of what goes wrong is not a forecast, so a second
+loop (`learn/mistakes.py`) looks at what was done:
+
+- **What the trades have done so far.** Every filled order since the rules started,
+  grouped by kind (stocks sold, theme ETF sold, core ETFs bought, T-bills) and marked
+  to the latest close. A sale is judged by what the shares sold are worth now.
+- **Three checks**, run from the journal and the run log, each finding dated and, where
+  it can be measured, priced in dollars:
+  - `shortfall`: a day's fills landed more than 0.5% of their value away from the
+    closes the plan was approved on.
+  - `lapsed`: an approval older than a week that was never sent, or sent only in part,
+    and not replaced by a later trade in the same ticker.
+  - `outage`: a scheduled job that did nothing but fail for three days or more.
+- **Lessons** (table `lessons`). One row per mistake: what happened, its cost, the
+  cause, what was changed, and the check that would see it again (`shortfall`, or
+  `outage:collect.broker` to watch one job). A lesson is `open` or `fixed` with a date.
+  A finding dated after the fix means the fix did not hold, and the report says so.
+
+The checks cannot write a lesson; they only find. The desk owes one for every finding
+no lesson speaks for (the brief lists them), adds the mistakes no check can see (a
+decision made on an unchecked number, a figure passed on wrongly), and says in its
+review what the week's plan does about each open lesson. Lessons arrive in
+`proposals.json` and are stored when the plan is submitted; the weekly report prints
+the trade table, the findings and the lessons in its learning section.
+
+The decision review counts each decision once: an approval that never traded and was
+replaced by a later plan for the same ticker is left out.
+
 ## Safety
 
 The executor (`execute/executor.py`) is the only code that places orders. Its checks are

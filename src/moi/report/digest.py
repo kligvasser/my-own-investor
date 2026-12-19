@@ -244,11 +244,18 @@ def _week_review(con: duckdb.DuckDBPyConnection, now: datetime) -> list[str]:
     since = now - timedelta(days=7)
     lines = ["", "<b>The week</b>"]
     readings = _readings(con)
-    if readings:
+    if readings and now - readings[-1].at > timedelta(days=2):
+        # The last reading is old: a figure built on it would describe an earlier week
+        # under this week's heading.
+        lines.append(f"• Account: not read since {readings[-1].at:%a %-d %b}, so no figure")
+    elif readings:
         start = _before(readings, readings[-1].at - timedelta(days=6, hours=12))
         if start is not None:
             account, market = _change(con, start, readings[-1])
-            lines.append(f"• Account {_versus(account, market)}")
+            lines.append(
+                f"• Account {_versus(account, market)}, "
+                f"{start.at:%-d %b} to {readings[-1].at:%-d %b}"
+            )
     orders = _orders_line(con, since)
     lines.append(f"• {orders}" if orders else "• No orders")
     claims = {

@@ -77,7 +77,7 @@ Broker, keys, Telegram and the TWS settings the routine needs:
 | Command | What it does |
 |---|---|
 | `moi dashboard` | Approve, arm, and see holdings, rules and results |
-| `moi risk` · `moi swan` · `moi learn` | The rules, the news drivers, the scorecard |
+| `moi risk` · `moi swan` · `moi learn` | The rules, the news drivers, the scorecard and the lessons |
 | `moi notify digest` | Today's digest |
 | `moi arm` · `moi disarm` | Arm or withdraw the approved orders |
 | `moi standing on\|off\|status` | The standing approval for stops |

@@ -10,11 +10,12 @@ can be checked before it is submitted (``moi desk check``).
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from moi.learn.ledger import Claim
+from moi.learn.mistakes import Lesson, parse_lessons
 
 PROPOSALS = "proposals.json"
 BRIEF_JSON = "brief.json"
@@ -53,6 +54,7 @@ class DeskBook:
     entries: list[DeskEntry]
     holdings_review: dict[str, str] = field(default_factory=dict)
     model: str | None = None  # filled in by whoever ran it, for the report
+    lessons: list[Lesson] = field(default_factory=list)  # new or updated this week
 
     def weights(self) -> dict[str, float]:
         return {e.ticker: e.target_weight for e in self.entries}
@@ -141,6 +143,7 @@ def parse_book(raw: Any) -> DeskBook:
     if not isinstance(review_raw, dict):
         errors.append("holdings_review: an object mapping ticker to a one-line verdict")
         review_raw = {}
+    lessons = parse_lessons(raw.get("lessons"), errors)
     if errors:
         raise DeskError("proposals.json has problems:\n- " + "\n- ".join(errors))
     return DeskBook(
@@ -150,6 +153,7 @@ def parse_book(raw: Any) -> DeskBook:
         entries=entries,
         holdings_review={str(k).upper(): str(v) for k, v in review_raw.items()},
         model=_model(raw.get("model")),
+        lessons=lessons,
     )
 
 
@@ -238,6 +242,16 @@ def sanitize(book: DeskBook) -> DeskBook:
         ],
         holdings_review={t: redact(v) for t, v in book.holdings_review.items()},
         model=book.model,
+        lessons=[
+            replace(
+                item,
+                title=redact(item.title),
+                what=redact(item.what),
+                cause=redact(item.cause),
+                change=redact(item.change),
+            )
+            for item in book.lessons
+        ],
     )
 
 
