@@ -184,3 +184,21 @@ def test_upsert_is_idempotent(db) -> None:
     ).fetchone()[0]
     assert count == 2
     assert close == 99.0
+
+
+def test_a_dividend_restates_the_adjusted_history(db) -> None:
+    """Only the adjusted close moves on a dividend, and that is enough to refetch."""
+    from moi.ingest.prices import diverged_tickers
+
+    for ticker in ("PAID", "QUIET"):
+        db.execute(
+            "INSERT INTO prices_daily (ticker, date, close, adj_close, source) "
+            "VALUES (?, '2026-12-18', 91.5, 91.5, 't')",
+            [ticker],
+        )
+    refetched = [
+        # A 0.3% payment went ex since the bar was stored: same close, lower adjusted close.
+        PriceRow("PAID", date(2026, 12, 18), None, None, None, 91.5, 91.225, None, "yfinance"),
+        PriceRow("QUIET", date(2026, 12, 18), None, None, None, 91.5, 91.5001, None, "yfinance"),
+    ]
+    assert diverged_tickers(db, refetched) == {"PAID"}

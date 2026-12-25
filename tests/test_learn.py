@@ -169,6 +169,35 @@ def test_first_target_book_of_a_week_stands_and_cash_weeks_are_kept(db) -> None:
     assert db.execute("SELECT count(DISTINCT week_end) FROM target_books").fetchone()[0] == 2
 
 
+def test_market_fund_claims_it_beats_cash_only_when_it_is_in_the_book(monkeypatch) -> None:
+    from moi.core.rotation import CoreConfig
+    from moi.risk.engine import PositionRisk
+
+    core = CorePlan(
+        as_of=date(2026, 11, 30), cash_etf="BIL", roles={"DIA": "market", "BIL": "cash"}
+    )
+    policy = RiskPolicy()
+    empty = RiskReport(as_of=datetime(2026, 12, 25))
+    holding = RiskReport(
+        as_of=datetime(2026, 12, 25),
+        positions=[PositionRisk("DIA", 0.05, False, None, high=500, last=500)],
+    )
+    buy = Action("DIA", "BUY", 0.0, 0.05, rule="market fund: holds idle money")
+
+    def claims(actions, risk):
+        return {
+            (c.source, c.subject, c.benchmark, c.direction)
+            for c in weekly_claims(actions, core, risk, None, policy)
+        }
+
+    monkeypatch.setattr("moi.learn.report.get_core_config", lambda: CoreConfig(market_weight=0.15))
+    assert claims([], empty) == set()  # neither held nor bought: nothing to score
+    assert claims([buy], empty) == {("market_fund", "DIA", "BIL", 1)}
+    assert claims([], holding) == {("market_fund", "DIA", "BIL", 1)}
+    monkeypatch.setattr("moi.learn.report.get_core_config", lambda: CoreConfig())
+    assert claims([buy], empty) == set()  # switched off
+
+
 def test_weekly_claims_restate_rule_outputs(db) -> None:
     sell = Action("AAOI", "SELL", 0.05, 0.0, rule="RISK EXIT — trailing stop: -40% from its high")
     trim = Action("SMH", "TRIM", 0.41, 0.30, rule="RISK — trimmed to the 30% look-through cap")
@@ -264,3 +293,64 @@ def test_attribution_measures_holdings_at_the_snapshot_prices(db) -> None:
     assert a.category == pytest.approx(-0.0625 + 0.01)
     assert a.selection == pytest.approx(0.5 * ((80 / 90 - 1) - (90 / 96 - 1)))
     assert a.other == pytest.approx(0.0, abs=1e-9)
+
+
+def test_a_split_after_the_claim_does_not_read_as_a_crash(db) -> None:
+    """The start is read on the basis the history is on now, not the price frozen then."""
+    _px(db, "SITM", D0, 435.0)
+    _px(db, "BIL", D0, 90.0)
+    record(db, [Claim("stop_exit", "SITM", "BIL", -1, 91, "SITM lags cash")], D0)
+    # 3-for-1: the history is restated to a third, and the stock has in fact risen 20%.
+    _px(db, "SITM", D0, 145.0)
+    _px(db, "SITM", date(2026, 12, 18), 174.0)
+    _px(db, "BIL", date(2026, 12, 18), 90.0)
+    board = scoreboard(db, date(2026, 12, 18))[0]
+    assert board.running == pytest.approx(-0.20)  # the claim is behind, not 60 points ahead
+
+
+def test_a_dividend_counts_toward_the_return(db) -> None:
+    db.execute(
+        "INSERT INTO prices_daily (ticker, date, close, adj_close, source) VALUES "
+        "('XLE', ?, 100, 100, 't'), ('BIL', ?, 91.5, 91.5, 't')",
+        [D0, D0],
+    )
+    record(db, [Claim("desk", "XLE", "BIL", 1, 28, "XLE beats cash")], D0)
+    # XLE pays 1% and closes at 99: flat with the payment. The history is restated.
+    db.execute("UPDATE prices_daily SET adj_close = 99 WHERE ticker = 'XLE'")
+    db.execute(
+        "INSERT INTO prices_daily (ticker, date, close, adj_close, source) VALUES "
+        "('XLE', ?, 99, 99, 't'), ('BIL', ?, 91.5, 91.5, 't')",
+        [D1, D1],
+    )
+    assert scoreboard(db, D1)[0].running == pytest.approx(0.0)
+
+
+def test_the_frozen_price_stands_in_when_the_claims_day_is_gone(db) -> None:
+    _px(db, "XLE", D0, 100)
+    _px(db, "SPY", D0, 500)
+    record(db, [_claim()], D0)
+    db.execute("DELETE FROM prices_daily WHERE date = ?", [D0])
+    _px(db, "XLE", D1, 110)
+    _px(db, "SPY", D1, 500)
+    assert scoreboard(db, D1)[0].running == pytest.approx(0.10)
+
+
+def test_a_deposit_is_not_a_gain_in_the_attribution(db) -> None:
+    from moi.risk.policy import Flow
+
+    db.execute("INSERT INTO universe (ticker, is_benchmark, active) VALUES ('SPY', TRUE, TRUE)")
+    _px(db, "SPY", D0, 100)
+    _px(db, "SPY", date(2026, 12, 11), 110)
+    for when, nlv, value in (
+        (datetime(2026, 12, 4, 23, 30), 100_000, 100_000),
+        (datetime(2026, 12, 11, 23, 30), 120_000, 110_000),  # +10% and 10,000 paid in
+    ):
+        db.execute(
+            "INSERT INTO portfolio_snapshots VALUES (?, 'U1', 'SPY', 1, 1, ?, ?)",
+            [when, value, nlv],
+        )
+    policy = RiskPolicy(flows=[Flow(date=date(2026, 12, 7), amount=10_000)])
+    a = attribute(db, policy=policy)
+    assert a is not None and a.account == pytest.approx(0.10)
+    unlisted = attribute(db, policy=RiskPolicy())
+    assert unlisted is not None and unlisted.account == pytest.approx(0.20)

@@ -44,8 +44,11 @@ def _score_predictions(con: duckdb.DuckDBPyConnection) -> int:
     return score_due(con)
 
 
-def collect_everything(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
-    """Run all collectors; a failing step is reported, not fatal. Returns (name, outcome)."""
+Step = tuple[str, Callable[[duckdb.DuckDBPyConnection], int]]
+YIELD_SECONDS = 20.0  # longer than a waiting job's poll (15 s), so it gets its turn
+
+
+def _steps() -> list[Step]:
     from moi.ingest.congress import collect_congress
     from moi.ingest.edgar_13f import collect_13f
     from moi.ingest.edgar_form4 import collect_form4
@@ -57,42 +60,88 @@ def collect_everything(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
     from moi.ingest.social import collect_social
 
     settings = get_settings()
-
-    steps: list[tuple[str, Callable[[], int]]] = [
+    return [
         # First and isolated like every other step: a universe.yaml typo must not
         # abort the whole nightly run before any collector fires.
-        ("universe", lambda: sync_universe(con)),
-        ("prices", lambda: collect_prices(con, years=settings.price_history_years)),
-        ("13f", lambda: collect_13f(con)),
-        ("form4", lambda: collect_form4(con)),
-        ("congress", lambda: collect_congress(con)),
-        ("polymarket", lambda: collect_polymarket(con)),
-        ("news", lambda: collect_news(con)),
-        ("macro", lambda: collect_macro(con)),
+        ("universe", sync_universe),
+        ("prices", lambda con: collect_prices(con, years=settings.price_history_years)),
+        ("13f", collect_13f),
+        ("form4", collect_form4),
+        ("congress", collect_congress),
+        ("polymarket", collect_polymarket),
+        ("news", collect_news),
+        ("macro", collect_macro),
         # After prices (fresh closes size the estimates): snapshot the account when
         # TWS is up, diff vs the previous snapshot, and record any trade made outside
         # moi so the decision journal follows the IB portal silently.
-        ("broker", lambda: sync_broker_moves(con)),
+        ("broker", sync_broker_moves),
         # Last: slowest step (external last30days engine, minutes per ticker) — its
         # per-ticker cadence window keeps most nightly runs a no-op.
-        ("social", lambda: collect_social(con)),
+        ("social", collect_social),
         # White Swan: after news and macro, so the day's stories and sensor data are in.
         # Logging the states nightly is what makes the record forward-looking.
-        ("swan", lambda: _run_swan(con)),
-        ("learn", lambda: _score_predictions(con)),
+        ("swan", _run_swan),
+        ("learn", _score_predictions),
         # Urgent triggers ride on the nightly run: the standalone `moi watch` was never
         # scheduled, so stops, drawdown and a blind account would go unreported.
-        ("watch", lambda: len(_run_watch(con))),
+        ("watch", lambda con: len(_run_watch(con))),
     ]
-    results: list[tuple[str, str]] = []
-    for name, fn in steps:
-        try:
-            results.append((name, f"ok ({fn()} rows)"))
-        except Exception as exc:
-            log.error("collect_step_failed", step=name, error=str(exc))
-            results.append((name, f"ERROR: {exc}"))
+
+
+def _run_step(step: Step, con: duckdb.DuckDBPyConnection) -> tuple[str, str]:
+    name, fn = step
+    try:
+        return name, f"ok ({fn(con)} rows)"
+    except Exception as exc:
+        log.error("collect_step_failed", step=name, error=str(exc))
+        return name, f"ERROR: {exc}"
+
+
+def _mark_collected(con: duckdb.DuckDBPyConnection) -> None:
     # The weekly sitting skips its own collection when this one is recent.
     from moi.schedule.sitting import COLLECTED_KEY, mark
 
     mark(con, COLLECTED_KEY)
+
+
+def collect_everything(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
+    """Run all collectors; a failing step is reported, not fatal. Returns (name, outcome)."""
+    results = [_run_step(step, con) for step in _steps()]
+    _mark_collected(con)
+    return results
+
+
+def collect_in_turns(
+    connect: Callable[[], duckdb.DuckDBPyConnection], *, pause: float = YIELD_SECONDS
+) -> list[tuple[str, str]]:
+    """The same collection, letting go of the database between steps.
+
+    DuckDB has one writer. The daily job used to hold the database from its first step
+    to its last, and on a machine that sleeps that is most of a day: the hourly trading
+    run found it busy through a whole session. Here each step opens the database, does
+    its work and closes it, and the job then stays away for a moment so that a run that
+    is waiting gets in before the next step starts. A step that cannot get the database
+    is reported like any other failure; the rest still run.
+    """
+    import time
+
+    results: list[tuple[str, str]] = []
+    steps = _steps()
+    for index, step in enumerate(steps):
+        try:
+            con = connect()
+        except duckdb.IOException as exc:
+            if index == 0:
+                raise  # held before the job began: the caller reports it, as before
+            log.error("collect_step_failed", step=step[0], error=str(exc))
+            results.append((step[0], "ERROR: the database was busy"))
+            continue
+        try:
+            results.append(_run_step(step, con))
+            if index == len(steps) - 1:
+                _mark_collected(con)
+        finally:
+            con.close()
+        if pause and index < len(steps) - 1:
+            time.sleep(pause)
     return results

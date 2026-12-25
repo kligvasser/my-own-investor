@@ -74,7 +74,7 @@ sittings everything runs on its own; the owner logs in to TWS, reviews, approves
 |---|---|---|
 | `com.moi.collect` | daily 06:30 | Collects data, labels stories, scores due claims, runs the alert checks |
 | `com.moi.weekly` | hourly on the sitting day and the next morning | `moi weekly --auto`: builds the week's report once, then exits at once |
-| `com.moi.trade` | hourly | `moi execute --armed`: sends armed orders in US market hours, nothing outside them |
+| `com.moi.trade` | hourly | `moi execute --armed`: sends armed orders in US market hours on trading days, nothing outside them |
 | `com.moi.dashboard` | always | The dashboard on `127.0.0.1` |
 
 **The report waits for the broker** (`schedule/sitting.py`). Every order is sized
@@ -186,6 +186,7 @@ unlock key like an armed batch, without an expiry).
 | Stale prices | no close in 7 days | A stale theme proxy reads as *unknown*, not closed: the sleeve is held, no buys and no exits. A holding with stale prices gets no stop. Both are reported. |
 | Blind account | snapshot older than 3 days | Reported as blind, never as empty. Nothing is queued. |
 | Core rotation | top 5 of 17 ETFs, 3/6/12-month momentum | A pick must be above its 10-month average, else the slot holds T-bills. Entries are staged 5% a week. A 3% cash buffer is always kept; T-bills hold all other idle money. |
+| Market fund | up to 15% of the account (`market_weight`) | A broad fund (`role: market`) holds money the picks and the theme ETF leave unused, in place of T-bills. Entered 5% a week; sold first when a pick, a cap or the ladder needs the room. `market_weight: 0` switches it off. |
 
 Everything is sized against the whole account. Holdings the system does not manage
 (a benchmark ETF, a stock outside the universe) still use up cluster room, exposure
@@ -198,8 +199,16 @@ the drawdown ladder the exposure budget is filled core first (as held, then this
 staged adds) and the theme ETF last, so the concentrated bet is cut before the
 diversified one.
 
-T-bills hold everything the week's plan leaves unused beyond the 3% buffer. That
-includes money a staged entry will take over the next weeks, and whatever the desk
+The market fund is the owner's decision, not a signal: it is not ranked with the core
+funds and needs no trend. It takes what is left after the picks and the theme ETF, up to
+its share, and is the first thing sold when room is short (a fifth slot filling, the
+ladder, a cluster cap if the fund is partly the theme). A cut for room is a limit the
+desk cannot overrule, and the desk cannot buy more of it than the rules size. While it
+is held or bought the ledger carries its claim (`market_fund`: it beats T-bills over 13
+weeks), so the decision is scored like any rule.
+
+T-bills hold everything the week's plan leaves unused beyond the 3% buffer and the
+market fund. That includes money a staged entry will take over the next weeks, and whatever the desk
 holds back: the T-bills are sold down again as each step is bought. A T-bill purchase
 is the one buy that may exceed `max_order_usd`: it goes out in cap-sized parts, last in
 the batch and only with cash already in the account.
@@ -250,8 +259,9 @@ proof.
 ## Learning loop
 
 - **Prediction ledger.** Every rule output becomes a claim: subject, benchmark,
-  direction, horizon. Base prices are frozen when it is made. It is scored when due.
-  One claim per source, subject and month.
+  direction, horizon. The prices of the day are kept with it as a record; scoring
+  starts from the stored history on that same date, which follows a later split or
+  dividend. It is scored when due. One claim per source, subject and month.
 - **Experiments** (`config/experiments.yaml`). Each rule has a minimum number of
   resolved claims and a hit-rate bar, and a status: collecting, passing or failing.
   A shadow rule goes live only after it passes.
@@ -270,13 +280,16 @@ loop (`learn/mistakes.py`) looks at what was done:
 
 - **What the trades have done so far.** Every filled order since the rules started,
   grouped by kind (stocks sold, theme ETF sold, core ETFs bought, T-bills) and marked
-  to the latest close. A sale is judged by what the shares sold are worth now.
-- **Three checks**, run from the journal and the run log, each finding dated and, where
+  to the latest close, with what the shares have paid out since the fill. A sale is
+  judged by what the shares sold are worth now.
+- **Four checks**, run from the journal and the run log, each finding dated and, where
   it can be measured, priced in dollars:
   - `shortfall`: a day's fills landed more than 0.5% of their value away from the
     closes the plan was approved on.
   - `lapsed`: an approval older than a week that was never sent, or sent only in part,
     and not replaced by a later trade in the same ticker.
+  - `unanswered`: a plan left three days or more with not one suggestion decided,
+    priced by what its moves have done since it was queued.
   - `outage`: a scheduled job that did nothing but fail for three days or more.
 - **Lessons** (table `lessons`). One row per mistake: what happened, its cost, the
   cause, what was changed, and the check that would see it again (`shortfall`, or
@@ -376,7 +389,14 @@ DuckDB allows one writer, so only one `moi` pipeline process runs at a time.
 | Quiver / Unusual Whales (optional) | Congressional trades |
 
 The daily job (`moi collect all`) runs the collectors, then labels new stories, logs
-driver and category states, scores due predictions, and runs the alert checks.
+driver and category states, scores due predictions, and runs the alert checks. It opens
+the database for each step and lets go in between, so the hourly trading run is never
+shut out for the length of a collection (on a machine that sleeps, that can be hours).
+
+Prices are stored with a dividend-adjusted close, and every return is measured on it.
+A dividend restates the adjusted close of every earlier day, so when the days refetched
+each morning disagree with the stored ones on either close, that ticker's whole history
+is fetched again. A split is handled the same way.
 
 ## Code map
 
@@ -426,13 +446,15 @@ job at a time and data pages show a "database busy" notice while it holds the lo
   are re-priced once an hour. A price that moves more than 1% between the reading and
   the order's arrival leaves it unfilled until the next hourly run. The quote for a
   ticker not yet held comes from Yahoo and can lag by a minute or more.
-- The trading job does not know US market holidays. A one-day order sent on a holiday
-  waits for the next session.
+- The trading job knows the exchange's holidays and short days by rule
+  (`schedule/market_days.py`), not a closure the exchange announces on its own. An order
+  sent on such a day waits for the next session.
 - The routine needs TWS to stay logged in through the week (its auto-restart setting)
   and a fresh login after IBKR's weekly reset. Without it the job reports that it could
   not send.
-- Deposits and withdrawals must be listed by hand (`config/flows.local.yaml`);
-  an unlisted withdrawal reads as a loss.
+- Deposits and withdrawals must be listed by hand (`config/flows.local.yaml`). An
+  unlisted withdrawal reads as a loss; an unlisted deposit reads as a gain and raises
+  the high the drawdown is measured from.
 - The ranking backtest covers one bullish regime.
 - 13F and congressional data arrive weeks late and are treated as context.
 - Attribution is exact for buy-and-hold and approximate when trades happen between

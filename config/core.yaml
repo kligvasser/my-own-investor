@@ -12,3 +12,8 @@ park_cash: true           # hold all idle cash in the cash ETF (role: cash), als
 cash_step: 1.0            # the cash ETF may rise at most this much per week (1.0 = no limit;
                           # a large purchase goes out in parts under the order caps)
 cash_buffer: 0.03         # always leave this share as plain cash for fees and rounding
+market_weight: 0.15       # the market fund (role: market in config/universe.yaml) holds money the
+                          # picks and the theme ETF leave unused, up to this share of the account,
+                          # entered `step` a week; it is sold first when a pick or the drawdown
+                          # ladder needs the room. What is still idle goes to the cash ETF.
+                          # The owner's decision of 2026-12-25 (0 = no market fund).

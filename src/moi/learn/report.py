@@ -6,7 +6,7 @@ from datetime import date
 
 import duckdb
 
-from moi.core.rotation import CorePlan
+from moi.core.rotation import CorePlan, get_core_config
 from moi.learn.attribution import Attribution, attribute, shadow_book
 from moi.learn.ledger import (
     LABELS,
@@ -96,6 +96,23 @@ def weekly_claims(
                 "core_pick", ticker, MARKET, 1, CORE_HORIZON, f"{ticker} beats {MARKET} this month"
             )
         )
+    if cash and get_core_config().market_weight > 0:
+        # Idle money in the market fund in place of T-bills is a bet that it beats them.
+        in_book = {p.ticker for p in risk.positions if p.weight > 0}
+        in_book |= {a.ticker for a in actions if a.action in ("BUY", "ADD")}
+        for ticker in sorted(t for t, r in core.roles.items() if r == "market"):
+            if ticker not in in_book:
+                continue
+            claims.append(
+                Claim(
+                    "market_fund",
+                    ticker,
+                    cash,
+                    1,
+                    STOCK_HORIZON,
+                    f"{ticker} beats cash over 13 weeks (idle money in the market fund)",
+                )
+            )
     if cash:
         for row in core.rows:
             if row.picked and not row.invested:

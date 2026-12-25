@@ -8,6 +8,11 @@ never churns them.
 
 ``core_targets`` then turns the picks into this week's weights under the risk policy:
 look-through cluster caps, the account drawdown ladder, and staged entries.
+
+A *market fund* (an ETF with ``role: market``, off unless ``market_weight`` is set) holds
+money the picks and the theme ETF leave unused, up to that share of the account. It is
+entered in the same weekly steps, is the first to give way when room is short, and what
+is still idle after it goes to the cash ETF.
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ class CoreConfig(BaseModel):
     park_cash: bool = True
     cash_step: float = 1.0
     cash_buffer: float = 0.03
+    market_weight: float = 0.0  # the most the market fund(s) may hold; 0 = none
 
 
 def load_core_config(path: Path | None = None) -> CoreConfig:
@@ -180,6 +186,7 @@ def core_targets(
     #    left (never more than they already hold).
     theme: dict[str, float] = {}
     forced = report.forced_exits
+    cluster_room: list[tuple[dict[str, float], float]] = []  # what each cap leaves free
     for cluster in policy.clusters.values():
         cap = policy.sleeves.cluster_cap
         fixed = sum(p.weight * cluster.weights.get(p.ticker, 0.0) for p in outside)
@@ -211,6 +218,7 @@ def core_targets(
                     f"RISK — trimmed to the {cap:.0%} look-through cap for its cluster "
                     "(no adds while the entry gate is closed)"
                 )
+        cluster_room.append((cluster.weights, room))
 
     # 2. What each pick would move to this week: staged, and not at all while the
     #    system cannot see the account or the pick is gated.
@@ -280,6 +288,49 @@ def core_targets(
         if weight > 1e-4:
             targets[ticker] = weight
         notes.setdefault(ticker, why[ticker])
+
+    # 3b. The market fund takes what is still unused, up to its share of the account,
+    #     in the same weekly steps as a pick. It is the first to give way: when the
+    #     picks or the ladder need the room, it is sold down before anything else.
+    funds = sorted(t for t, r in plan.roles.items() if r == "market")
+    free = max(0.0, left - sum(theme.values()))
+    for ticker in funds:
+        have = held.get(ticker, 0.0)
+        weight = cfg.market_weight / len(funds)
+        if weight <= 0 and have <= 0:
+            continue
+        reason = f"market fund: holds idle money, up to {weight:.0%} of the account"
+        if report.account_blocks and weight > have:
+            weight = have
+            reason += " — adds blocked: " + "; ".join(report.account_blocks)
+        elif blocked and ticker in blocked and weight > have:
+            weight = have
+            reason += f" — adds blocked: {blocked[ticker]}"
+        elif weight > have + cfg.step:
+            weight = have + cfg.step
+            reason += f" — staged entry, +{cfg.step:.0%} of the account per week"
+        for i, (looks, room) in enumerate(cluster_room):
+            look = looks.get(ticker, 0.0)
+            if look <= 0:
+                continue
+            if weight * look > room + 1e-9:
+                weight = room / look
+                reason = (
+                    f"scaled to the {policy.sleeves.cluster_cap:.0%} look-through cap "
+                    "for its cluster"
+                )
+            cluster_room[i] = (looks, room - weight * look)
+        if weight > free + 1e-9:
+            reason = (
+                trimmed + " (the market fund gives way first)"
+                if have > free + 1e-4
+                else reason + f" — limited by {limit}"
+            )
+            weight = free
+        free -= weight
+        if weight > 1e-4:
+            targets[ticker] = weight
+        notes[ticker] = reason
 
     # 4. Held core ETFs that lost their slot rotate out.
     for ticker, weight in held.items():

@@ -35,6 +35,7 @@ LABELS = {
     "cluster_cap": "Cap trims: the trimmed ETF did worse than cash (13 wks)",
     "core_pick": "Core picks beat the S&P 500 (1 month)",
     "core_cash": "Core slots held as cash: the ETF did worse than cash (1 month)",
+    "market_fund": "Market fund: idle money in it beat cash (13 wks)",
     "trend_gate_closed": "Entry gate closed: the theme did worse than cash (13 wks)",
     "trend_gate_open": "Entry gate open: the theme beat cash (13 wks)",
     "swan_negative": "White Swan negative: the category lagged the S&P 500 (8 wks)",
@@ -80,7 +81,11 @@ def _close(con: duckdb.DuckDBPyConnection, ticker: str, day: date) -> tuple[date
 
 
 def record(con: duckdb.DuckDBPyConnection, claims: list[Claim], made_on: date | None = None) -> int:
-    """Freeze the claims with today's prices. One per (source, subject, month)."""
+    """Record the claims with today's prices. One per (source, subject, month).
+
+    The prices are kept with the claim as a record; scoring starts from the stored
+    history on the same date (see :func:`_base`), which follows splits and dividends.
+    """
     made_on = made_on or date.today()
     written = 0
     for c in claims:
@@ -119,12 +124,29 @@ def record(con: duckdb.DuckDBPyConnection, claims: list[Claim], made_on: date | 
     return written
 
 
+def _base(
+    con: duckdb.DuckDBPyConnection, ticker: str, base_date: date, frozen: float | None
+) -> float | None:
+    """The price a claim starts from, on the basis the stored history is on today.
+
+    The price frozen with the claim is right only until the history is restated: a
+    split divides every earlier price, a dividend lowers every earlier adjusted close.
+    Compared with a price on the new basis, the frozen one reads a 3-for-1 split as a
+    67% fall and drops every dividend. So the start is read from the stored history
+    on the claim's own date, and the frozen price is used only when that day is gone.
+    """
+    stored = _close(con, ticker, base_date)
+    return stored[1] if stored and stored[0] == base_date else frozen
+
+
 def _edge(
     con: duckdb.DuckDBPyConnection, row: tuple[Any, ...], on: date
 ) -> tuple[float, date] | None:
-    """Realized (subject minus benchmark) return from the frozen base to ``on``."""
-    subject, bench, base_date, base_subject, base_bench = row
+    """Realized (subject minus benchmark) return from the claim's base date to ``on``."""
+    subject, bench, base_date, frozen_subject, frozen_bench = row
     s, b = _close(con, subject, on), _close(con, bench, on)
+    base_subject = _base(con, subject, base_date, frozen_subject)
+    base_bench = _base(con, bench, base_date, frozen_bench)
     if not s or not b or s[0] <= base_date or not base_subject or not base_bench:
         return None
     return (s[1] / base_subject - 1) - (b[1] / base_bench - 1), min(s[0], b[0])

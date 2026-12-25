@@ -7,7 +7,8 @@ money is lost, which no forecast covers:
     kind of decision behind it, in dollars against not having traded;
   * **checks** that find a mistake in the records without anyone reporting it: fills far
     from the price the owner approved on (``shortfall``), approvals that were never
-    carried out (``lapsed``), a scheduled job failing for days (``outage``);
+    carried out (``lapsed``), a plan left with no decision (``unanswered``), a scheduled
+    job failing for days (``outage``);
   * **lessons**: a register kept by the weekly desk. Each one says what happened, what
     it cost, what was changed, and names the check that would see it again. A lesson
     marked fixed whose check fires after the fix is reported as having come back.
@@ -28,11 +29,12 @@ from moi.risk.policy import get_policy
 
 log = get_logger(__name__)
 
-CHECKS = ("shortfall", "lapsed", "outage")
+CHECKS = ("shortfall", "lapsed", "unanswered", "outage")
 KINDS = ("decision", "execution", "operations", "process")
 STATUSES = ("open", "fixed")
 SHORTFALL_NOTE = 0.005  # a day's fills this far (of the money traded) from the approved price
 OUTAGE_DAYS = 3  # a job failing this many days running is an outage, not a blip
+UNANSWERED_DAYS = 3  # a plan left this long with no decision has missed its sessions
 LOOKBACK_DAYS = 28  # how far back the checks are shown; lessons are tested on all of it
 
 
@@ -75,6 +77,8 @@ def _kind(side: str, role: str | None, is_etf: bool) -> str:
         return "T-bills bought or sold (idle cash)"
     if role == "theme":
         return "Theme ETF sold (cap and trims)" if side == "SELL" else "Theme ETF bought"
+    if role == "market":
+        return "Market fund sold" if side == "SELL" else "Market fund bought (idle money)"
     if is_etf:
         return "Core ETFs bought" if side == "BUY" else "Core ETFs sold"
     return "Stocks sold (stops and sleeve cuts)" if side == "SELL" else "Stocks bought"
@@ -85,6 +89,7 @@ def trade_groups(con: duckdb.DuckDBPyConnection, since: date | None = None) -> l
 
     A sale is judged by what the shares sold are worth now (selling at 100 what is worth
     90 today saved 10 a share); a purchase by what the shares bought are worth now.
+    Worth now includes what the shares have paid out since the fill.
     """
     since = since or get_policy().policy_start
     rows = con.execute(
@@ -93,18 +98,26 @@ def trade_groups(con: duckdb.DuckDBPyConnection, since: date | None = None) -> l
                coalesce(o.filled_qty, o.quantity), o.fill_price,
                (SELECT p.close FROM prices_daily p
                 WHERE p.ticker = o.ticker AND p.close IS NOT NULL
-                ORDER BY p.date DESC LIMIT 1) AS latest
+                ORDER BY p.date DESC LIMIT 1) AS latest,
+               -- Close over adjusted close on the day of the fill: one plus what has
+               -- been paid out per share since. Without it a fund reads as down by
+               -- its own dividend the day it goes ex.
+               (SELECT p.close / p.adj_close FROM prices_daily p
+                WHERE p.ticker = o.ticker AND p.close IS NOT NULL AND p.adj_close > 0
+                  AND p.date <= cast(coalesce(o.filled_at, o.created_at) AS DATE)
+                ORDER BY p.date DESC LIMIT 1) AS paid
         FROM orders o LEFT JOIN universe u ON u.ticker = o.ticker
         WHERE o.status = 'filled' AND o.fill_price IS NOT NULL AND o.created_at >= ?
         """,
         [since],
     ).fetchall()
     groups: dict[str, list[float]] = {}
-    for side, role, is_etf, qty, fill, latest in rows:
+    for side, role, is_etf, qty, fill, latest, paid in rows:
         if not qty or latest is None:
             continue
         label = _kind(str(side), role, bool(is_etf))
-        moved = (float(fill) - float(latest)) if side == "SELL" else (float(latest) - float(fill))
+        worth = float(latest) * float(paid or 1.0)
+        moved = (float(fill) - worth) if side == "SELL" else (worth - float(fill))
         entry = groups.setdefault(label, [0, 0.0, 0.0])
         entry[0] += 1
         entry[1] += float(qty) * float(fill)
@@ -205,6 +218,71 @@ def _lapsed(con: duckdb.DuckDBPyConnection, since: date, today: date) -> list[Fi
     return findings
 
 
+def _unanswered(con: duckdb.DuckDBPyConnection, since: date, today: date) -> list[Finding]:
+    """Plans that waited ``UNANSWERED_DAYS`` or more with not one suggestion decided.
+
+    A plan is the suggestions queued by one run. It stops waiting when the next run
+    replaces it, or it is waiting still. What its moves would have made since then is
+    measured from the close before it was queued to the latest close (dividends
+    included), on the account's value at the time: the price of leaving it unanswered,
+    or what leaving it saved.
+    """
+    rows = con.execute(
+        """
+        SELECT date_trunc('minute', s.created_at) AS run, s.ticker, s.status, s.decided_at,
+               coalesce(s.target_weight, 0) - coalesce(s.current_weight, 0) AS step,
+               (SELECT max(n.net_liquidation) FROM portfolio_snapshots n
+                WHERE n.taken_at = (SELECT max(m.taken_at) FROM portfolio_snapshots m
+                                    WHERE m.taken_at <= s.created_at)) AS account,
+               (SELECT coalesce(p.adj_close, p.close) FROM prices_daily p
+                WHERE p.ticker = s.ticker AND p.date < cast(s.created_at AS DATE)
+                  AND coalesce(p.adj_close, p.close) IS NOT NULL
+                ORDER BY p.date DESC LIMIT 1) AS then_px,
+               (SELECT coalesce(p.adj_close, p.close) FROM prices_daily p
+                WHERE p.ticker = s.ticker AND coalesce(p.adj_close, p.close) IS NOT NULL
+                ORDER BY p.date DESC LIMIT 1) AS now_px
+        FROM suggestions s
+        WHERE cast(s.created_at AS DATE) >= ?
+        ORDER BY s.created_at, s.ticker
+        """,
+        [since],
+    ).fetchall()
+    plans: dict[datetime, list[tuple[Any, ...]]] = {}
+    for run, *rest in rows:
+        plans.setdefault(run, []).append(tuple(rest))
+    findings = []
+    for run, items in plans.items():
+        if any(status not in ("PENDING", "SUPERSEDED") for _t, status, *_ in items):
+            continue  # the owner answered it, in whole or in part
+        ended = [decided for _t, status, decided, *_ in items if status == "SUPERSEDED"]
+        until = max(ended) if len(ended) == len(items) else None
+        waited = ((until.date() if until else today) - run.date()).days
+        if waited < UNANSWERED_DAYS:
+            continue
+        missed, priced = 0.0, True
+        for _ticker, _status, _decided, step, account, then_px, now_px in items:
+            if not account or not then_px or not now_px:
+                priced = False
+                break
+            missed += float(step) * float(account) * (float(now_px) / float(then_px) - 1)
+        tickers = ", ".join(sorted(str(item[0]) for item in items))
+        state = "then replaced" if until else "still waiting"
+        detail = (
+            f"{len(items)} suggestion(s) queued on {_day(run.date())} waited {waited} day(s) "
+            f"with no decision, {state} ({tickers})"
+        )
+        if priced:
+            detail += (
+                ". Its moves would have gained since"
+                if missed > 0
+                else f". Leaving it saved {_money(-missed)} so far"
+            )
+        findings.append(
+            Finding("unanswered", run.date(), detail, missed if priced and missed > 0 else None)
+        )
+    return findings
+
+
 def _outage(con: duckdb.DuckDBPyConnection, since: date) -> list[Finding]:
     """A scheduled job with nothing but failed runs for ``OUTAGE_DAYS`` days running."""
     rows = con.execute(
@@ -261,10 +339,11 @@ def find_mistakes(
             found += check(con, since)
         except Exception as exc:  # one broken check must not hide the others
             log.warning("mistake_check_failed", check=check.__name__, error=str(exc)[:160])
-    try:
-        found += _lapsed(con, since, today)
-    except Exception as exc:
-        log.warning("mistake_check_failed", check="_lapsed", error=str(exc)[:160])
+    for dated in (_lapsed, _unanswered):
+        try:
+            found += dated(con, since, today)
+        except Exception as exc:
+            log.warning("mistake_check_failed", check=dated.__name__, error=str(exc)[:160])
     return sorted(found, key=lambda f: (f.day, f.check))
 
 

@@ -2,21 +2,23 @@
 
 Each run looks at the New York clock and does one of three things:
 
-- **open** (09:35 to 15:50 ET, Monday to Friday): reconcile earlier orders, check every
+- **open** (09:35 to 15:50 ET on a trading day; to 12:50 on the three short days):
+  reconcile earlier orders, check every
   order still live against the price now and cancel the ones that cannot fill where
   they are, then send whatever is left of the armed batch at the price now. A buy that
   is waiting for cash from a sell goes out an hour later, once the sell has filled.
   Under the owner's standing approval (``execute/standing.py``) it also queues and sends
   the sale of any position past its stop, and keeps the backstop stop orders at the
   broker in step with the positions.
-- **after** (16:00 to 20:00 ET): reconcile, put orders that lapsed unfilled back on the
+- **after** (from the close to 20:00 ET): reconcile, put orders that lapsed unfilled back on the
   list for tomorrow, and send one summary of the day.
 - **closed**: nothing, without touching the database or the broker.
 
 The run places nothing the owner did not approve and arm (``execute/arming.py``) or
 cover with the standing approval for stops, and every executor rail applies to every
-order. US market holidays are not known here: a
-one-day order sent on a holiday simply waits for the next session.
+order. Weekends and the exchange's holidays (``schedule/market_days.py``) are closed
+days: an order sent on one would wait at the broker and fill at the next open, at a
+price set days earlier.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ from moi.execute.executor import (
 from moi.execute.standing import open_stop_ids, queue_stop_exits, recent_stop_ids, standing
 from moi.logging import get_logger
 from moi.report.notify import send, send_once
+from moi.schedule.market_days import closes_at, holiday, is_session, previous_session
 from moi.schedule.sitting import READY_KEY
 
 log = get_logger(__name__)
@@ -50,6 +53,7 @@ NEW_YORK = ZoneInfo("America/New_York")
 FIRST_ORDER = time(9, 35)  # a few minutes after the open: the opening auction is over
 LAST_ORDER = time(15, 50)
 CLOSE = time(16, 0)
+STOP_BEFORE_CLOSE = timedelta(minutes=10)  # no new order in the closing minutes
 WRAP_UP_UNTIL = time(20, 0)
 
 COLLECT_OVERDUE = timedelta(hours=30)  # the daily collection runs every morning
@@ -63,25 +67,38 @@ def _new_york(now: datetime | None) -> datetime:
 
 
 def market_phase(now: datetime | None = None) -> str:
-    """'open', 'after' or 'closed', by the New York clock (holidays not considered)."""
+    """'open', 'after' or 'closed', by the New York clock and the exchange's calendar."""
     ny = _new_york(now)
-    if ny.weekday() >= 5:
+    if not is_session(ny.date()):
         return "closed"
-    if FIRST_ORDER <= ny.time() < LAST_ORDER:
+    close = closes_at(ny.date())
+    last_order = (datetime.combine(ny.date(), close) - STOP_BEFORE_CLOSE).time()
+    if FIRST_ORDER <= ny.time() < last_order:
         return "open"
-    if CLOSE <= ny.time() < WRAP_UP_UNTIL:
+    if close <= ny.time() < WRAP_UP_UNTIL:
         return "after"
     return "closed"
+
+
+def closed_because(now: datetime | None = None) -> str:
+    """Why nothing is sent right now, in a few words (for the log and a run by hand)."""
+    ny = _new_york(now)
+    name = holiday(ny.date())
+    if name:
+        return f"the US market is closed for {name}"
+    if is_session(ny.date()) and closes_at(ny.date()) != CLOSE:
+        return f"the US market closes early today ({closes_at(ny.date()):%H:%M} New York time)"
+    return "the US market is closed"
 
 
 def last_close(now: datetime | None = None) -> datetime:
     """The most recent regular close, as a naive local time (how orders are stamped)."""
     ny = _new_york(now)
-    close = ny.replace(hour=CLOSE.hour, minute=0, second=0, microsecond=0)
+    day = previous_session(ny.date())
+    close = datetime.combine(day, closes_at(day), tzinfo=NEW_YORK)
     if ny < close:
-        close -= timedelta(days=1)
-    while close.weekday() >= 5:
-        close -= timedelta(days=1)
+        day = previous_session(day - timedelta(days=1))
+        close = datetime.combine(day, closes_at(day), tzinfo=NEW_YORK)
     return close.astimezone().replace(tzinfo=None)
 
 

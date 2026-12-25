@@ -235,15 +235,16 @@ def collect_all_cmd() -> None:
     import duckdb
 
     from moi.db import connect
-    from moi.ingest.runner import collect_everything
+    from moi.ingest.runner import collect_in_turns
     from moi.report.digest import send_daily
     from moi.schedule import health
 
-    # Scheduled job: wait out a dashboard-launched run instead of dying on the lock.
+    # Scheduled job: wait out a dashboard-launched run instead of dying on the lock, and
+    # let go of the database between steps so the hourly trading run is never shut out.
     # Busy even after the wait is worth a word at once: there is no retry until tomorrow.
     with health.watched("collect", ignore=(duckdb.IOException,), busy_threshold=1):
+        results = collect_in_turns(lambda: connect(wait_lock_seconds=900))
         con = connect(wait_lock_seconds=900)
-        results = collect_everything(con)
     health.beat("collect")
     typer.echo("\ncollect all — summary")
     failed = False
@@ -742,6 +743,7 @@ def execute(
             COLLECT_OVERDUE,
             FIRST_ORDER,
             LAST_ORDER,
+            closed_because,
             market_phase,
             run_armed,
         )
@@ -757,8 +759,8 @@ def execute(
             # hourly job's log the timed line also shows that the job ran (the machine
             # was awake).
             typer.echo(
-                f"{datetime.now():%Y-%m-%d %H:%M} the US market is closed: armed orders go "
-                f"out on weekdays, {FIRST_ORDER:%H:%M} to {LAST_ORDER:%H:%M} New York time"
+                f"{datetime.now():%Y-%m-%d %H:%M} {closed_because()}: armed orders go out "
+                f"on trading days, {FIRST_ORDER:%H:%M} to {LAST_ORDER:%H:%M} New York time"
             )
         if phase == "closed":
             return  # every hour, all week: stay off the database outside the session

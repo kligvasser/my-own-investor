@@ -40,6 +40,13 @@ experiments:
     measure: {source: core_pick, min_resolved: 30, min_hit_rate: 0.45}
     if_fail: replace the rotation with a fixed diversified mix (the drawdown ladder stays)
 
+  - id: market-fund
+    status: live            # adds risk: live by the owner's decision of 2026-12-25, not by a passed gate
+    started: 2026-12-25
+    hypothesis: Idle money held in the market fund does better than the same money in T-bills over the next 13 weeks.
+    measure: {source: market_fund, min_resolved: 12, min_hit_rate: 0.55}
+    if_fail: return idle money to T-bills (market_weight 0 in config/core.yaml)
+
   - id: stock-ranker
     status: live
     started: 2026-12-04

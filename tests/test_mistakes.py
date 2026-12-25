@@ -244,3 +244,79 @@ def test_the_plan_files_lessons_are_checked() -> None:
     for needle in ("id: a short slug", "kind: one of", "watch: one of", "cost_usd", "fixed_on"):
         assert needle in text
     assert "listed twice" in text
+
+
+def _queued(
+    db: Any,
+    sid: str,
+    ticker: str,
+    made: datetime,
+    step: float,
+    *,
+    status: str = "PENDING",
+    decided: datetime | None = None,
+) -> None:
+    db.execute(
+        """INSERT INTO suggestions (id, created_at, week_end, ticker, action, current_weight,
+                                    target_weight, status, decided_at)
+           VALUES (?, ?, '2026-12-18', ?, 'ADD', 0.05, ?, ?, ?)""",
+        [sid, made, ticker, 0.05 + step, status, decided],
+    )
+
+
+def test_a_plan_left_with_no_decision_is_found_and_priced(db: Any) -> None:
+    made = datetime(2026, 12, 13, 7, 7)
+    db.execute(
+        "INSERT INTO portfolio_snapshots (taken_at, account, ticker, quantity, avg_cost, "
+        "market_value, net_liquidation) VALUES (?, 'DU1', 'XLV', 10, 100, 1000, 50000)",
+        [made - timedelta(minutes=1)],
+    )
+    for ticker, then, now in (("XLV", 100.0, 104.0), ("XLP", 50.0, 49.0)):
+        _price(db, ticker, date(2026, 12, 11), then)
+        _price(db, ticker, date(2026, 12, 18), now)
+    _queued(db, "p1", "XLV", made, 0.05)  # +5% of $50,000 in a fund up 4%: $100 missed
+    _queued(db, "p2", "XLP", made, 0.05)  # the same in a fund down 2%: $50 saved
+
+    [found] = find_mistakes(db, START, TODAY)
+    assert found.check == "unanswered" and found.day == date(2026, 12, 13)
+    assert "2 suggestion(s) queued on 13 Dec waited 6 day(s) with no decision" in found.detail
+    assert "still waiting (XLP, XLV)" in found.detail
+    assert found.cost_usd == pytest.approx(50.0)  # the two together
+
+
+def test_a_plan_answered_or_replaced_at_once_is_not_unanswered(db: Any) -> None:
+    first = datetime(2026, 12, 12, 16, 35)
+    second = datetime(2026, 12, 13, 7, 7)
+    # Rebuilt the next morning: it waited less than a day.
+    _queued(db, "a1", "XLV", first, 0.05, status="SUPERSEDED", decided=second)
+    # Answered in part: one approved, one left. The owner looked at it.
+    _queued(db, "b1", "XLV", second, 0.05, status="APPROVED", decided=datetime(2026, 12, 19, 9))
+    _queued(db, "b2", "XLP", second, 0.05)
+    assert [f.check for f in find_mistakes(db, START, TODAY)] == []
+
+
+def test_a_plan_that_would_have_lost_says_what_waiting_saved(db: Any) -> None:
+    made = datetime(2026, 12, 13, 7, 7)
+    db.execute(
+        "INSERT INTO portfolio_snapshots (taken_at, account, ticker, quantity, avg_cost, "
+        "market_value, net_liquidation) VALUES (?, 'DU1', 'XLP', 10, 100, 1000, 50000)",
+        [made - timedelta(minutes=1)],
+    )
+    _price(db, "XLP", date(2026, 12, 11), 50.0)
+    _price(db, "XLP", date(2026, 12, 18), 49.0)
+    _queued(db, "p1", "XLP", made, 0.05, status="SUPERSEDED", decided=datetime(2026, 12, 20, 7))
+    [found] = find_mistakes(db, START, TODAY)
+    assert "waited 7 day(s) with no decision, then replaced" in found.detail
+    assert "Leaving it saved $50 so far" in found.detail and found.cost_usd is None
+
+
+def test_the_trade_table_counts_what_a_fund_has_paid_since_the_fill(db: Any) -> None:
+    db.execute("INSERT INTO universe (ticker, tradable_etf, etf_role) VALUES ('XLE', TRUE, 'core')")
+    # Bought at 100. The fund then paid 1 a share and closes at 99: nothing lost.
+    db.execute(
+        "INSERT INTO prices_daily (ticker, date, close, adj_close, source) VALUES "
+        "('XLE', '2026-12-08', 100, 99, 't'), ('XLE', '2026-12-18', 99, 99, 't')"
+    )
+    _trade(db, "s1", "XLE", "BUY", 10, 100.0, approved=datetime(2026, 12, 8, 17))
+    [group] = trade_groups(db, START)
+    assert group.result == pytest.approx(0.0, abs=0.01)

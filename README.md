@@ -26,8 +26,8 @@ Rules decide, the ranking only proposes, and every rule is scored against what h
    theme counted through ETFs, 5% per stock, 20% trailing stops, and a trend gate that
    says when to get back in.
 2. **A diversified ETF core** ([config/core.yaml](config/core.yaml)): about 70% of the
-   account, rotated monthly by momentum with a trend filter; all idle money beyond a 3%
-   buffer sits in T-bills.
+   account, rotated monthly by momentum with a trend filter. A broad market fund holds
+   idle money up to a set share; the rest beyond a 3% buffer sits in T-bills.
 3. **A capped stock sleeve** ([config/universe.yaml](config/universe.yaml)): at most 30%,
    in ranked small and mid-cap hardware names.
 4. **White Swan** ([config/swan.yaml](config/swan.yaml)): reads every news story for

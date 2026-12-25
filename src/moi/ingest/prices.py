@@ -195,6 +195,9 @@ def tracked_tickers(con: duckdb.DuckDBPyConnection) -> list[str]:
 
 
 DIVERGENCE_TOLERANCE = 0.005  # overlap close mismatch beyond 0.5% → retro-adjustment
+# A dividend restates every earlier adjusted close by its yield and leaves the closes
+# alone. The smallest that matters here is a T-bill fund's monthly payment (about 0.3%).
+ADJUSTED_TOLERANCE = 0.0005
 SHORT_HISTORY = 0.9  # a refetch with under 90% of the stored bars is not a full history
 NEW_YORK = ZoneInfo("America/New_York")
 SESSION_SETTLED = time(16, 30)  # New York: from here today's bar is a close
@@ -307,11 +310,14 @@ def incremental_starts(
 
 
 def diverged_tickers(con: duckdb.DuckDBPyConnection, rows: list[PriceRow]) -> set[str]:
-    """Tickers whose refetched bars disagree with stored closes on overlapping dates.
+    """Tickers whose refetched bars disagree with what is stored on overlapping dates.
 
-    yfinance retro-adjusts the whole history on splits (and Adj Close on dividends);
-    a mismatch inside the overlap window means everything older is stale too, so the
-    caller should full-refetch these tickers.
+    yfinance retro-adjusts the whole history on splits, and the adjusted close on every
+    dividend. A mismatch inside the overlap window means everything older is stale too,
+    so the caller should full-refetch these tickers. The adjusted close is compared as
+    well as the close: after a dividend only it moves, and a history whose older bars
+    are adjusted for fewer dividends than its newer ones loses each payment from every
+    return measured across it.
     """
     if not rows:
         return set()
@@ -319,9 +325,9 @@ def diverged_tickers(con: duckdb.DuckDBPyConnection, rows: list[PriceRow]) -> se
     min_date = min(r.date for r in rows)
     placeholders = ", ".join("?" for _ in tickers)
     stored = {
-        (t, d): float(c)
-        for t, d, c in con.execute(
-            f"SELECT ticker, date, close FROM prices_daily "
+        (t, d): (float(c), float(a) if a is not None else None)
+        for t, d, c, a in con.execute(
+            f"SELECT ticker, date, close, adj_close FROM prices_daily "
             f"WHERE date >= ? AND close IS NOT NULL AND ticker IN ({placeholders})",
             [min_date, *tickers],
         ).fetchall()
@@ -329,7 +335,12 @@ def diverged_tickers(con: duckdb.DuckDBPyConnection, rows: list[PriceRow]) -> se
     out: set[str] = set()
     for r in rows:
         old = stored.get((r.ticker, r.date))
-        if old and r.close and abs(r.close / old - 1) > DIVERGENCE_TOLERANCE:
+        if not old:
+            continue
+        close, adjusted = old
+        if (close and r.close and abs(r.close / close - 1) > DIVERGENCE_TOLERANCE) or (
+            adjusted and r.adj_close and abs(r.adj_close / adjusted - 1) > ADJUSTED_TOLERANCE
+        ):
             out.add(r.ticker)
     return out
 

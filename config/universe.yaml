@@ -12,6 +12,7 @@ benchmarks:
   # tradable: the system may propose trimming/holding it (it is the AI/tech cluster proxy).
   - {ticker: SMH,  name: "VanEck Semiconductor ETF", tradable: true, role: theme}
   - {ticker: SOXX, name: "iShares Semiconductor ETF"}
+  - {ticker: DIA,  name: "Dow Jones Industrial Average ETF", tradable: true, role: market}
 
 # Diversified core (config/core.yaml): ETFs the monthly rotation chooses among. They are
 # tradable but never enter the stock ranking. `role: cash` marks the T-bill parking ETF.

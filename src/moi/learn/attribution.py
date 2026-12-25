@@ -203,7 +203,9 @@ def attribute(
             market += scale * weight * r_market
             category += scale * weight * (r_cat - r_market)
             selection += scale * weight * (r - r_cat)
-    account = books[-1][2] / base - 1
+    # Money moved in or out between the two snapshots is not performance.
+    added = policy.net_flows(books[-1][0]) - policy.net_flows(books[0][0])
+    account = (books[-1][2] - added) / base - 1
     return Attribution(
         label=label,
         start=books[0][0],
@@ -258,5 +260,7 @@ def shadow_book(con: duckdb.DuckDBPyConnection) -> Shadow | None:
     actual = None
     books = [b for b in _daily_books(con) if b[0] >= start]
     if len(books) >= 2:
-        actual = books[-1][2] / books[0][2] - 1
+        policy = get_policy()
+        added = policy.net_flows(books[-1][0]) - policy.net_flows(books[0][0])
+        actual = (books[-1][2] - added) / books[0][2] - 1
     return Shadow(start=start, end=end, weeks=len(weeks), shadow=nav - 1, actual=actual)

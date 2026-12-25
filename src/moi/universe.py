@@ -21,8 +21,8 @@ class Instrument:
     name: str | None
     sub_sector: str | None
     is_benchmark: bool
-    tradable_etf: bool = False  # ETF the executor may trade (core / cash / theme proxy)
-    etf_role: str | None = None  # 'core' | 'cash' | 'theme'
+    tradable_etf: bool = False  # ETF the executor may trade (core / cash / theme / market)
+    etf_role: str | None = None  # 'core' | 'cash' | 'theme' | 'market'
 
 
 def load_universe(path: Path | None = None) -> list[Instrument]:

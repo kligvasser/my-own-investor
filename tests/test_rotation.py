@@ -291,3 +291,82 @@ def test_parking_counts_stocks_and_never_adds_while_the_account_is_unseen(db) ->
     blind = _report(account_blocks=["the account snapshot is too old"])
     targets, _ = core_targets(plan, {"BIL": 0.10}, blind, policy=_policy(), cfg=cfg)
     assert targets["BIL"] == pytest.approx(0.10)  # kept, not added to
+
+
+# --------------------------------------------------------------------------- #
+# The market fund: idle money in a broad fund in place of T-bills
+# --------------------------------------------------------------------------- #
+MARKET_CFG = CFG.model_copy(update={"market_weight": 0.15})
+
+
+def test_market_fund_is_off_unless_a_weight_is_set(db) -> None:
+    _seed(db)
+    _etf(db, "DIA", "market")
+    plan = core_plan(db, CFG, today=TODAY)
+    targets, notes = core_targets(plan, {}, _report(), policy=_policy(), cfg=CFG)
+    assert "DIA" not in targets and "DIA" not in notes
+    # It is not ranked with the core funds either.
+    assert "DIA" not in {r.ticker for r in plan.rows}
+
+
+def test_market_fund_takes_idle_money_in_steps_before_tbills(db) -> None:
+    _seed(db)
+    _etf(db, "DIA", "market")
+    plan = core_plan(db, MARKET_CFG, today=TODAY)
+    targets, notes = core_targets(plan, {}, _report(), policy=_policy(), cfg=MARKET_CFG)
+    assert targets["DIA"] == pytest.approx(0.05)
+    assert notes["DIA"].startswith("market fund") and "staged entry" in notes["DIA"]
+    held = {"XLE": 0.20, "XLV": 0.20, "XLP": 0.20, "DIA": 0.10, "BIL": 0.27}
+    targets, notes = core_targets(plan, held, _report(), policy=_policy(), cfg=MARKET_CFG)
+    assert targets["DIA"] == pytest.approx(0.15)  # its ceiling, and no further
+    assert "staged entry" not in notes["DIA"]
+    # T-bills hold only what the picks and the market fund leave.
+    assert targets["BIL"] == pytest.approx(1.0 - 0.60 - 0.15 - CFG.cash_buffer)
+
+
+def test_market_fund_gives_way_to_the_picks_and_the_theme(db) -> None:
+    _seed(db)
+    _etf(db, "DIA", "market")
+    plan = core_plan(db, MARKET_CFG, today=TODAY)
+    held = {"XLE": 0.20, "XLV": 0.20, "XLP": 0.20, "SMH": 0.30, "DIA": 0.15}
+    targets, notes = core_targets(plan, held, _report(), policy=_policy(), cfg=MARKET_CFG)
+    assert targets["SMH"] == pytest.approx(0.30) and targets["XLE"] == pytest.approx(0.20)
+    assert targets["DIA"] == pytest.approx(0.97 - 0.60 - 0.30)
+    assert notes["DIA"].startswith("trimmed to keep")  # a limit the desk cannot overrule
+    assert "BIL" not in targets
+
+
+def test_market_fund_is_sold_first_under_the_drawdown_ladder(db) -> None:
+    _seed(db)
+    _etf(db, "DIA", "market")
+    plan = core_plan(db, MARKET_CFG, today=TODAY)
+    report = _report(drawdown=-0.12, exposure_cap=0.40)
+    held = {"XLE": 0.20, "XLV": 0.14, "DIA": 0.15}
+    targets, notes = core_targets(plan, held, report, policy=_policy(), cfg=MARKET_CFG)
+    assert targets["XLE"] == pytest.approx(0.20) and targets["XLV"] >= 0.14
+    assert "DIA" not in targets
+    assert notes["DIA"].startswith("RISK") and "ladder" in notes["DIA"]
+
+
+def test_market_fund_is_not_added_to_while_the_account_is_blind(db) -> None:
+    _seed(db)
+    _etf(db, "DIA", "market")
+    plan = core_plan(db, MARKET_CFG, today=TODAY)
+    report = _report(account_blocks=["account snapshot is 5 days old"])
+    targets, notes = core_targets(plan, {"DIA": 0.05}, report, policy=_policy(), cfg=MARKET_CFG)
+    assert targets["DIA"] == pytest.approx(0.05)
+    assert "adds blocked" in notes["DIA"]
+
+
+def test_market_fund_inside_a_cluster_respects_its_cap(db) -> None:
+    """A market fund that is partly the theme (QQQ, say) uses the theme's room."""
+    _seed(db)
+    _etf(db, "QQQ", "market")
+    plan = core_plan(db, MARKET_CFG, today=TODAY)
+    policy = RiskPolicy(
+        clusters={"ai_tech": Cluster(proxy="SMH", universe=True, weights={"SMH": 1.0, "QQQ": 0.6})}
+    )
+    held = {"SMH": 0.27, "QQQ": 0.10}
+    targets, notes = core_targets(plan, held, _report(), policy=policy, cfg=MARKET_CFG)
+    assert targets["QQQ"] == pytest.approx(0.05)  # 3% of cluster room left, at 0.6 look-through
+    assert "look-through cap" in notes["QQQ"]

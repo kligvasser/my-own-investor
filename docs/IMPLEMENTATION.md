@@ -550,6 +550,31 @@ account-level risk control. The ranking still proposes; these layers decide.
   traded; the Saturday message gave a "week" figure built on a reading a week old (it
   now says the account was not read, and otherwise names the two dates); `moi desk
   prepare` failed when no single stock was held. Tests 418 → 433.
+- [x] **Scan after a second week offline** (2026-12-25): five faults, none found by a
+  loss. (1) Stored adjusted closes were refreshed for the last seven days only, so a
+  dividend never restated the older history and every return across a payment date
+  lost the payment (the ledger, the trade table, the core rule's month-end reading). A
+  mismatch in the adjusted close now refetches the ticker's history, as a mismatch in
+  the close already did. (2) The ledger scored from the price frozen with the claim,
+  which reads a split as a crash; it now starts from the stored history on the
+  claim's date. (3) The trading run treated every weekday as a session: on a holiday
+  an armed order would have waited at the broker and filled at the next open on an old
+  price. `schedule/market_days.py` holds the exchange's holidays and short days by
+  rule. (4) The daily collection held the database from its first step to its last;
+  on a sleeping machine that was most of a day and the hourly trading run found it
+  busy. It now opens the database per step (`collect_in_turns`). (5) The learning
+  section's account return ignored listed deposits. New check `unanswered`: a plan
+  left three days with nothing decided, priced by what its moves have done since.
+  Tests 433 → 453.
+- [x] **A market fund for idle money** (2026-12-25): the owner's goal is to beat the
+  S&P 500, and an account half in T-bills cannot. The rules could only buy an ETF the
+  rotation picked, so idle money had one home. A tradable ETF with `role: market`
+  (`config/universe.yaml`) now takes what the picks and the theme ETF leave unused, up
+  to `market_weight` of the account (`config/core.yaml`), in the same weekly steps as
+  a pick (`core/rotation.py` step 3b). It is last in the exposure budget: a pick, the
+  cash buffer, a cluster cap or the drawdown ladder take its room first, and such a
+  cut is a ceiling for the desk. New ledger source `market_fund` and experiment
+  `market-fund`, live by the owner's decision, not by a passed gate. Tests 453 → 460.
 
 ### Gate
 A rule that can add risk or change sizing stays in shadow until its ledger source has
